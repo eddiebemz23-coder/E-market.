@@ -32,6 +32,9 @@ export const POST = withRoute(async (request: Request) => {
       purpose: body.purpose,
       defaultRegion: body.defaultRegion,
       allowNewAccount: false,
+      device: body.deviceId
+        ? { deviceId: body.deviceId, deviceFingerprint: body.deviceFingerprint }
+        : undefined,
     });
     return jsonBody({
       ...result,

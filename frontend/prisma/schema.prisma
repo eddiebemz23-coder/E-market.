@@ -25,6 +25,7 @@ enum UserRole {
   BUYER
   SELLER
   ADMIN
+  SUPER_ADMIN
 }
 
 enum AccountStatus {
@@ -33,6 +34,12 @@ enum AccountStatus {
   SUSPENDED
   BANNED
   DELETED
+}
+
+enum AccountIdentifierKind {
+  EMAIL
+  PHONE
+  DEVICE
 }
 
 enum Gender {
@@ -151,6 +158,7 @@ enum ShopStatus {
   ACTIVE
   SUSPENDED // admin action (dispute, fraud)
   CLOSED
+  BANNED // permanent; cannot be reopened
 }
 
 enum KycStatus {
@@ -353,6 +361,7 @@ enum AdminAction {
   PRODUCT_REJECT
   SHOP_SUSPEND
   SHOP_RESTORE
+  SHOP_BAN
   USER_BAN
   USER_UNBAN
   USER_VERIFY
@@ -520,18 +529,23 @@ model User {
   lastLoginAt       DateTime?     @db.Timestamptz(6)
   failedLoginCount  Int           @default(0)
   lockedUntil       DateTime?     @db.Timestamptz(6)
+  bannedAt          DateTime?     @db.Timestamptz(6)
+  banReason         String?
   deletedAt         DateTime?     @db.Timestamptz(6)
 
   accounts              Account[]
+  identifiers           AccountIdentifier[]
+  devices               UserDevice[]
+  twoFactorChallenges   TwoFactorChallenge[]
   sessions              Session[]
   addresses             ShippingAddress[]
   carts                 Cart[]
-  orders                Order[]             @relation("BuyerOrders")
+  orders                Order[]              @relation("BuyerOrders")
   orderGroups           OrderGroup[]
   reviews               Review[]
   reviewVotes           ReviewVote[]
   wishlistEntries       WishlistEntry[]
-  shopsOwned            Shop[]              @relation("ShopOwner")
+  shopsOwned            Shop[]               @relation("ShopOwner")
   productAnswers        ProductQuestion[]
   productAnswersReplied ProductAnswer[]
   inventoryMovements    InventoryMovement[]
@@ -539,11 +553,11 @@ model User {
   promotions            Promotion[]
   payouts               Payout[]
   auditLogs             AuditLog[]
-  kycReviews            KycDocument[]       @relation("KycReviewer")
+  kycReviews            KycDocument[]        @relation("KycReviewer")
   notifications         Notification[]
   otpCodes              PhoneOtpCode[]
-  createdAt             DateTime            @default(now()) @db.Timestamptz(6)
-  updatedAt             DateTime            @updatedAt @db.Timestamptz(6)
+  createdAt             DateTime             @default(now()) @db.Timestamptz(6)
+  updatedAt             DateTime             @updatedAt @db.Timestamptz(6)
 
   @@index([role, status])
   @@index([countryId])
@@ -568,6 +582,67 @@ model PhoneOtpCode {
   @@index([phone, purpose, expiresAt])
   @@index([userId])
   @@map("phone_otp_codes")
+}
+
+model AccountIdentifier {
+  id        String                @id @default(cuid())
+  userId    String
+  user      User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind      AccountIdentifierKind
+  valueHash String
+  createdAt DateTime              @default(now()) @db.Timestamptz(6)
+
+  @@unique([userId, kind, valueHash])
+  @@index([kind, valueHash])
+  @@map("account_identifiers")
+}
+
+model UserDevice {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deviceHash      String
+  fingerprintHash String?
+  firstSeenAt     DateTime @default(now()) @db.Timestamptz(6)
+  lastSeenAt      DateTime @default(now()) @db.Timestamptz(6)
+
+  @@unique([userId, deviceHash])
+  @@index([deviceHash])
+  @@index([fingerprintHash])
+  @@map("user_devices")
+}
+
+model BannedIdentifier {
+  id           String                @id @default(cuid())
+  kind         AccountIdentifierKind
+  valueHash    String
+  reason       String?
+  sourceUserId String?
+  createdAt    DateTime              @default(now()) @db.Timestamptz(6)
+
+  @@unique([kind, valueHash])
+  @@index([sourceUserId])
+  @@map("banned_identifiers")
+}
+
+model TwoFactorChallenge {
+  id              String    @id @default(cuid())
+  userId          String
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider        String    @default("password")
+  email           String
+  codeHash        String
+  attempts        Int       @default(0)
+  maxAttempts     Int       @default(5)
+  deviceHash      String
+  fingerprintHash String?
+  expiresAt       DateTime  @db.Timestamptz(6)
+  consumedAt      DateTime? @db.Timestamptz(6)
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+
+  @@index([userId, createdAt])
+  @@index([expiresAt])
+  @@map("two_factor_challenges")
 }
 
 model Account {
@@ -617,64 +692,67 @@ model VerificationToken {
 // ─────────────────────────────────────────────────────────────────────────────
 
 model Shop {
-  id                 String              @id @default(cuid())
-  ownerId            String
-  owner              User                @relation("ShopOwner", fields: [ownerId], references: [id], onDelete: Restrict)
-  name               String
-  slug               String              @unique
+  id                  String              @id @default(cuid())
+  ownerId             String
+  owner               User                @relation("ShopOwner", fields: [ownerId], references: [id], onDelete: Restrict)
+  name                String
+  slug                String              @unique
   /// Legacy Jumia-style numeric store page, useful for share links like bemz.co.ug/store/4821
-  legacyStoreId      Int?                @unique
-  logoUrl            String?
-  logoPublicId       String?
-  bannerUrl          String?
-  bannerPublicId     String?
-  description        String?
-  tagline            String?
-  phone              String
-  whatsappNumber     String?
-  email              String?
-  countryId          Int
-  country            Country             @relation(fields: [countryId], references: [id], onDelete: Restrict)
+  legacyStoreId       Int?                @unique
+  logoUrl             String?
+  logoPublicId        String?
+  bannerUrl           String?
+  bannerPublicId      String?
+  description         String?
+  tagline             String?
+  phone               String
+  whatsappNumber      String?
+  email               String?
+  countryId           Int
+  country             Country             @relation(fields: [countryId], references: [id], onDelete: Restrict)
   /// Physical/collection location used for delivery estimates.
-  baseDistrictId     Int?
-  baseDistrict       District?           @relation("ShopBaseLocation", fields: [baseDistrictId], references: [id], onDelete: SetNull)
-  streetAddress      String?
-  status             ShopStatus          @default(PENDING)
-  isVerified         Boolean             @default(false)
-  isOfficialStore    Boolean             @default(false) // brand flagship
-  kycStatus          KycStatus           @default(NOT_SUBMITTED)
-  kycApprovedAt      DateTime?           @db.Timestamptz(6)
+  baseDistrictId      Int?
+  baseDistrict        District?           @relation("ShopBaseLocation", fields: [baseDistrictId], references: [id], onDelete: SetNull)
+  streetAddress       String?
+  status              ShopStatus          @default(PENDING)
+  isVerified          Boolean             @default(false)
+  isOfficialStore     Boolean             @default(false) // brand flagship
+  kycStatus           KycStatus           @default(NOT_SUBMITTED)
+  kycApprovedAt       DateTime?           @db.Timestamptz(6)
   /// Identity captured with the KYC documents — required for tax invoices and disputes.
-  nationalIdNumber   String?
-  taxPin             String?
+  nationalIdNumber    String?
+  taxPin              String?
   /// Registered business name when the stall trades as a company rather than a person.
-  kycBusinessName    String?
+  kycBusinessName     String?
   /// Platform commission in basis points (1250 = 12.5%). Overrides category rate when set.
-  commissionRateBps  Decimal?            @db.Decimal(5, 2)
-  ratingAvg          Decimal?            @db.Decimal(3, 2)
-  ratingCount        Int                 @default(0)
-  followers          Int                 @default(0)
-  totalSalesCount    Int                 @default(0)
-  totalSalesMinor    BigInt              @default(0)
+  commissionRateBps   Decimal?            @db.Decimal(5, 2)
+  ratingAvg           Decimal?            @db.Decimal(3, 2)
+  ratingCount         Int                 @default(0)
+  negativeReviewCount Int                 @default(0)
+  bannedAt            DateTime?           @db.Timestamptz(6)
+  banReason           String?
+  followers           Int                 @default(0)
+  totalSalesCount     Int                 @default(0)
+  totalSalesMinor     BigInt              @default(0)
   /// Default fulfilment method advertised on product pages.
-  defaultFulfilment  FulfilmentType      @default(SELLER_DELIVERY)
-  dispatchSlaHours   Int                 @default(48)
+  defaultFulfilment   FulfilmentType      @default(SELLER_DELIVERY)
+  dispatchSlaHours    Int                 @default(48)
   /// Seller can pause shopping without delisting (market-stall / holiday mode).
-  vacationMode       Boolean             @default(false)
-  payoutAccount      PayoutAccount?
-  products           Product[]
-  shopCategories     ShopCategory[]
-  payouts            Payout[]
-  reviews            Review[]
-  orders             Order[]
-  shippingEstimates  ShippingEstimate[]
-  kycDocuments       KycDocument[]
-  coupons            Coupon[]
-  promotions         Promotion[]
-  inventoryMovements InventoryMovement[]
-  deletedAt          DateTime?           @db.Timestamptz(6)
-  createdAt          DateTime            @default(now()) @db.Timestamptz(6)
-  updatedAt          DateTime            @updatedAt @db.Timestamptz(6)
+  vacationMode        Boolean             @default(false)
+  payoutAccount       PayoutAccount?
+  products            Product[]
+  shopCategories      ShopCategory[]
+  payouts             Payout[]
+  reviews             Review[]
+  orders              Order[]
+  shippingEstimates   ShippingEstimate[]
+  kycDocuments        KycDocument[]
+  coupons             Coupon[]
+  promotions          Promotion[]
+  inventoryMovements  InventoryMovement[]
+  deletedAt           DateTime?           @db.Timestamptz(6)
+  createdAt           DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt           DateTime            @updatedAt @db.Timestamptz(6)
 
   @@index([status, isVerified])
   @@index([ownerId])
@@ -685,19 +763,19 @@ model Shop {
 
 /// Mobile-money-first payout destination: MTN MoMo / Airtel Money number, with bank as fallback.
 model PayoutAccount {
-  id            String          @id @default(cuid())
-  shopId        String          @unique
-  shop          Shop            @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  provider      PayoutProvider  @default(MTN_MOMO)
+  id            String         @id @default(cuid())
+  shopId        String         @unique
+  shop          Shop           @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  provider      PayoutProvider @default(MTN_MOMO)
   accountNumber String // MoMo MSISDN or bank account number
   accountName   String
   bankName      String?
-  isDefault     Boolean         @default(true)
-  isVerified    Boolean         @default(false)
-  verifiedAt    DateTime?       @db.Timestamptz(6)
+  isDefault     Boolean        @default(true)
+  isVerified    Boolean        @default(false)
+  verifiedAt    DateTime?      @db.Timestamptz(6)
   payouts       Payout[]
-  createdAt     DateTime        @default(now()) @db.Timestamptz(6)
-  updatedAt     DateTime        @updatedAt @db.Timestamptz(6)
+  createdAt     DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime       @updatedAt @db.Timestamptz(6)
 
   @@index([provider, accountNumber])
   @@map("payout_accounts")
@@ -1337,12 +1415,12 @@ model Review {
 /// One "helpful" tap per person per review. Without the unique pair this counter would be
 /// a number anyone can inflate with a loop.
 model ReviewVote {
-  id       String   @id @default(cuid())
-  reviewId String
-  review   Review   @relation(fields: [reviewId], references: [id], onDelete: Cascade)
-  userId   String
-  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  helpful  Boolean  @default(true)
+  id        String   @id @default(cuid())
+  reviewId  String
+  review    Review   @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  helpful   Boolean  @default(true)
   createdAt DateTime @default(now()) @db.Timestamptz(6)
 
   @@unique([reviewId, userId])
@@ -1502,8 +1580,8 @@ model Notification {
 /// Every privileged mutation is written here — refunds, bans, KYC decisions, payouts.
 model AuditLog {
   id        String      @id @default(cuid())
-  actorId   String
-  actor     User        @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  actorId   String?
+  actor     User?       @relation(fields: [actorId], references: [id], onDelete: SetNull)
   action    AdminAction
   entity    AuditEntity
   entityId  String

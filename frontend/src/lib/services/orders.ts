@@ -1,5 +1,5 @@
 import 'server-only';
-import { prisma, type OrderStatus, type PaymentProvider, type PaymentStatus, type Prisma } from '../prisma';
+import { Prisma, prisma, type OrderStatus, type PaymentProvider, type PaymentStatus } from '../prisma';
 import { badRequest, forbidden, notFound, unprocessable } from '../http';
 import { formatMoney } from '../money';
 import type { CurrencyCode } from '../money';
@@ -8,7 +8,7 @@ import { assertOrderConfirmOtp, requestOtp } from '../otp';
 import { maskPhone } from '../phone';
 import { settlePaymentSuccess } from '../payments';
 import { STALE_RESERVATION_MS } from './orders-shared';
-import type { AuthenticatedUser } from '../auth/guards';
+import { isAdminRole, type AuthenticatedUser } from '../auth/guards';
 
 /**
  * The order lifecycle, and the only place allowed to move it.
@@ -193,11 +193,11 @@ export async function listOrders(user: AuthenticatedUser, params: {
 }): Promise<{ orders: OrderSummary[]; total: number; page: number; perPage: number }> {
   const where: Prisma.OrderWhereInput = {};
 
-  if (user.role === 'ADMIN') {
+  if (isAdminRole(user.role)) {
     if (params.shopId) where.shopId = params.shopId;
   } else if (user.role === 'SELLER') {
     // A seller can only ever read their own queue, even if they pass someone else's shopId.
-    const shops = await prisma.shop.findMany({ where: { ownerId: user.id }, select: { id: true } });
+    const shops = await prisma.shop.findMany({ where: { ownerId: user.id, status: { not: 'BANNED' } }, select: { id: true } });
     if (shops.length === 0) return { orders: [], total: 0, page: params.page, perPage: params.perPage };
     where.shopId = params.shopId ? assertOwnShop(shops.map((shop) => shop.id), params.shopId) : { in: shops.map((shop) => shop.id) };
   } else {
@@ -247,7 +247,7 @@ const detailInclude = {
   refunds: { orderBy: { createdAt: 'desc' as const } },
   statusHistory: { orderBy: { createdAt: 'asc' as const } },
   reviews: { select: { id: true } },
-  shop: { select: { id: true, name: true, slug: true, ownerId: true } },
+  shop: { select: { id: true, name: true, slug: true, ownerId: true, status: true } },
   district: { select: { name: true } },
   buyer: { select: { id: true, name: true, phone: true } },
 } satisfies Prisma.OrderInclude;
@@ -259,8 +259,11 @@ async function loadAuthorisedOrder(orderId: string, user: AuthenticatedUser): Pr
   const order = await prisma.order.findUnique({ where: { id: orderId }, include: detailInclude });
   if (!order) throw notFound('Order not found');
 
-  const maySee = order.buyerId === user.id || order.shop.ownerId === user.id || user.role === 'ADMIN';
+  const maySee = order.buyerId === user.id || order.shop.ownerId === user.id || isAdminRole(user.role);
   if (!maySee) throw forbidden('This order is not yours');
+  if (!isAdminRole(user.role) && order.buyerId !== user.id && order.shop.ownerId === user.id && order.shop.status === 'BANNED') {
+    throw forbidden('This shop is permanently banned');
+  }
 
   return order;
 }
@@ -269,7 +272,7 @@ export async function getOrderDetail(orderId: string, user: AuthenticatedUser): 
   const order = await loadAuthorisedOrder(orderId, user);
   const summary = toSummary(order);
   const isBuyer = order.buyerId === user.id;
-  const isSeller = order.shop.ownerId === user.id || user.role === 'ADMIN';
+  const isSeller = order.shop.ownerId === user.id || isAdminRole(user.role);
 
   return {
     ...summary,
@@ -358,7 +361,7 @@ export async function loadOrderGroup(groupId: string, user: AuthenticatedUser) {
     },
   });
   if (!group) throw notFound('That order group no longer exists');
-  if (group.userId !== user.id && user.role !== 'ADMIN') throw forbidden('Those orders are not yours');
+  if (group.userId !== user.id && !isAdminRole(user.role)) throw forbidden('Those orders are not yours');
 
   return {
     id: group.id,
@@ -544,6 +547,19 @@ async function restockConsumed(tx: Prisma.TransactionClient, order: { id: string
   }
 }
 
+async function assertSellerMayMutate(
+  tx: Prisma.TransactionClient,
+  order: { shopId: string; shop: { ownerId: string } },
+  user: AuthenticatedUser,
+) {
+  if (isAdminRole(user.role)) return;
+  if (order.shop.ownerId !== user.id) throw forbidden('Only the seller of this parcel can update it');
+  const [shop] = await tx.$queryRaw<Array<{ status: string }>>(Prisma.sql`
+    SELECT "status" FROM "shops" WHERE "id" = ${order.shopId} FOR UPDATE
+  `);
+  if (!shop || shop.status === 'BANNED') throw forbidden('This shop is permanently banned');
+}
+
 export async function sellerTransition(params: {
   orderId: string;
   user: AuthenticatedUser;
@@ -554,7 +570,7 @@ export async function sellerTransition(params: {
   consumedStock: boolean;
 }): Promise<OrderDetail> {
   const order = await loadAuthorisedOrder(params.orderId, params.user);
-  if (order.shop.ownerId !== params.user.id && params.user.role !== 'ADMIN') {
+  if (order.shop.ownerId !== params.user.id && !isAdminRole(params.user.role)) {
     throw forbidden('Only the seller of this parcel can update it');
   }
 
@@ -568,6 +584,7 @@ export async function sellerTransition(params: {
 
   const now = new Date();
   await prisma.$transaction(async (tx) => {
+    await assertSellerMayMutate(tx, order, params.user);
     if (params.to === 'PACKED' && params.consumedStock) {
       await consumeStock(tx, order, params.user.id);
     }
@@ -622,7 +639,7 @@ export async function cancelOrder(params: {
   restock: boolean;
 }): Promise<OrderDetail> {
   const order = await loadAuthorisedOrder(params.orderId, params.user);
-  const by = params.user.role === 'ADMIN' ? 'ADMIN' : order.buyerId === params.user.id ? 'BUYER' : 'SELLER';
+  const by = isAdminRole(params.user.role) ? 'ADMIN' : order.buyerId === params.user.id ? 'BUYER' : 'SELLER';
 
   const cancellable = by === 'BUYER' ? BUYER_CANCELLABLE : SELLER_CANCELLABLE;
   if (!cancellable.includes(order.status) && by !== 'ADMIN') {
@@ -635,6 +652,7 @@ export async function cancelOrder(params: {
   const stockWasConsumed = ['PACKED', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(order.status);
 
   await prisma.$transaction(async (tx) => {
+    if (by === 'SELLER') await assertSellerMayMutate(tx, order, params.user);
     if (stockWasConsumed && params.restock) {
       await restockConsumed(tx, order, params.user.id, params.reason);
     } else if (!stockWasConsumed) {

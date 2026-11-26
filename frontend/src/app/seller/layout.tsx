@@ -25,9 +25,9 @@ export default async function SellerLayout({ children }: { children: React.React
 
   return (
     <>
-      {context && <SellerNav storefrontHref={`/shop/${context.shop.slug}`} />}
+      {context && context.shop.status !== 'BANNED' && <SellerNav storefrontHref={`/shop/${context.shop.slug}`} />}
       <div className="container-page space-y-5 py-6">
-        {context && (
+        {context && context.shop.status !== 'BANNED' && (
           <ShopStatusBanner
             status={context.shop.status}
             kycStatus={context.shop.kycStatus}

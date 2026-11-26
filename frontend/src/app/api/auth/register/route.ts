@@ -8,10 +8,9 @@ import { mergeGuestCart } from '@/lib/services/cart';
 /**
  * `POST /api/auth/register`
  *
- * Phone + SMS code is the normal way in — an account is created on first OTP login.
- * This endpoint is for the form that also sets a password and, with `asSeller`, opens the
- * shop shell in the same request so the seller lands on a dashboard that already exists.
- * The number stays unverified until the buyer completes an OTP sign-in.
+ * Registration creates the account with email and password, then requires a phone OTP and
+ * an emailed second-factor challenge before issuing a session. With `asSeller`, it also
+ * opens the shop shell in the same request so the seller lands on a dashboard that exists.
  */
 const bodySchema = z
   .object({

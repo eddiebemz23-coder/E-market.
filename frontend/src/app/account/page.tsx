@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { Heart, MapPin, Package, Star, Store, LayoutGrid } from 'lucide-react';
-import { getSessionUser } from '@/lib/auth/guards';
+import { getSessionUser, isAdminRole } from '@/lib/auth/guards';
 import { loadMe, listAddresses } from '@/lib/services/accounts';
 import { listOrders } from '@/lib/services/orders';
 import { pageData } from '@/lib/page-data';
@@ -103,7 +103,7 @@ export default async function AccountPage() {
         </section>
       )}
 
-      {(shops.length > 0 || user.role === 'SELLER' || user.role === 'ADMIN') && (
+      {(shops.length > 0 || user.role === 'SELLER') && (
         <section className="card space-y-3 p-5">
           <h2 className="text-sm font-semibold text-ink-900">Selling</h2>
           {shops.length === 0 ? (
@@ -139,12 +139,20 @@ export default async function AccountPage() {
               <LayoutGrid className="size-4" />
               Seller dashboard
             </LinkButton>
-            {user.role === 'ADMIN' && (
-              <LinkButton href="/admin" variant="outline" size="sm">
-                Admin dashboard
-              </LinkButton>
-            )}
           </div>
+        </section>
+      )}
+
+      {isAdminRole(user.role) && (
+        <section className="card flex flex-wrap items-center justify-between gap-3 p-5">
+          <div>
+            <h2 className="text-sm font-semibold text-ink-900">Platform administration</h2>
+            <p className="mt-1 text-sm text-ink-600">Admin tools do not require an active shop or seller profile.</p>
+          </div>
+          <LinkButton href="/admin" variant="outline" size="sm">
+            <LayoutGrid className="size-4" />
+            Admin dashboard
+          </LinkButton>
         </section>
       )}
 

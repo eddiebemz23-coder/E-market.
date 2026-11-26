@@ -13,14 +13,24 @@ const SOURCE_FILES = new Set([
   'src/lib/email.ts',
   'src/lib/otp.ts',
   'src/lib/auth/options.ts',
+  'src/lib/auth/device-identity.ts',
+  'src/lib/auth/guards.ts',
+  'src/lib/services/two-factor.ts',
+  'src/lib/services/reviews.ts',
   'src/lib/services/accounts.ts',
   'src/lib/services/moderation.ts',
   'src/lib/services/shops.ts',
+  'src/lib/services/orders.ts',
+  'src/lib/services/products.ts',
+  'src/lib/services/checkout.ts',
+  'src/lib/payments/index.ts',
   'src/lib/auth/password.ts',
   'src/lib/validation/auth.ts',
   'src/lib/validation/common.ts',
   'src/lib/validation/enums.ts',
   'src/lib/geo-africa.ts',
+  'src/app/api/me/route.ts',
+  'prisma/seed-testing-goods.ts',
 ]);
 const compiled = new Map();
 const quietConsole = { warn() {}, error() {}, log() {} };
@@ -89,7 +99,12 @@ function project(row, select) {
   return copy(select ? Object.fromEntries(Object.keys(select).map((key) => [key, row[key]])) : row);
 }
 function assignDefined(row, data) {
-  for (const [key, value] of Object.entries(data)) if (value !== undefined) row[key] = copy(value);
+  for (const [key, value] of Object.entries(data)) {
+    if (value === undefined) continue;
+    row[key] = value && typeof value === 'object' && Object.hasOwn(value, 'increment')
+      ? row[key] + value.increment
+      : copy(value);
+  }
   return row;
 }
 function ordered(events, ...expected) {
@@ -113,6 +128,13 @@ const NEW_PASSWORD = 'Replacement-example-82!';
 const OLD_HASH = '$2b$12$fixture-old-hash-not-a-real-credential';
 const NEW_HASH = '$2b$12$fixture-new-hash-not-a-real-credential';
 const VERIFIED_AT = new Date('2026-10-01T12:00:00Z');
+class FixturePrismaError extends Error {
+  constructor(code, message = 'Fixture Prisma error') {
+    super(message);
+    this.code = code;
+  }
+}
+const prismaTypes = { PrismaClientKnownRequestError: FixturePrismaError };
 function userRow(overrides = {}) {
   return {
     id: USER_ID, name: 'Amina N.', phone: '+256772123456', email: OLD_EMAIL,
@@ -208,6 +230,7 @@ function serviceFixture(t, database, options = {}) {
   });
   const http = Object.fromEntries([
     ['conflict', 409], ['forbidden', 403], ['notFound', 404], ['unprocessable', 422],
+    ['unauthorized', 401], ['serviceUnavailable', 503], ['tooManyRequests', 429],
   ].map(([name, status]) => [name, (message) => Object.assign(new Error(message), { status })]));
   function phone(raw) {
     const number = raw.replace(/[ ()-]/g, '');
@@ -217,7 +240,7 @@ function serviceFixture(t, database, options = {}) {
   }
   const deps = {
     'server-only': {},
-    '../prisma': { prisma: strictMocks(t, database, 'accounts.prisma') },
+    '../prisma': { prisma: strictMocks(t, database, 'accounts.prisma'), Prisma: prismaTypes },
     '../auth/password': password,
     '../phone': {
       tryNormalisePhone: phone,
@@ -228,6 +251,18 @@ function serviceFixture(t, database, options = {}) {
       },
     },
     '../http': http,
+    '../auth/device-identity': {
+      async assertNoBannedIdentifier(input) {
+        events.push('identity.checked');
+        if (options.bannedIdentity) throw http.forbidden('This email, phone number, or device is permanently banned from Bemz');
+      },
+      async recordAccountIdentity() { events.push('identity.recorded'); },
+      async snapshotPermanentBan(tx, userId, input, reason) {
+        events.push('ban.snapshotted');
+        if (options.snapshotBan) await options.snapshotBan({ tx, userId, input: copy(input), reason });
+      },
+      async isBannedHash() { return Boolean(options.bannedDevice); },
+    },
     '../slug': { uniqueSlug: async (value) => value.toLowerCase().replace(/\s+/g, '-'), shopSlugTaken: async () => false },
     '../email': {
       async notifyAccountChange(input) {
@@ -257,7 +292,11 @@ function profileFixture(t, options = {}) {
   const writes = [];
   const reads = [];
   const conflicts = [];
+  const revokedChallenges = [];
   const harness = serviceFixture(t, {
+    twoFactorChallenge: {
+      async updateMany(query) { revokedChallenges.push(plain(query)); return { count: 1 }; },
+    },
     user: {
       async findUnique(query) { reads.push(plain(query)); return project(user, query.select); },
       async findFirst(query) { conflicts.push(plain(query)); return options.duplicate ? { id: 'another-user' } : null; },
@@ -265,14 +304,18 @@ function profileFixture(t, options = {}) {
         writes.push(plain(query));
         events.push('user.write.start');
         if (options.writeGate) await options.writeGate.promise;
+        if (options.concurrentStatus) user.status = options.concurrentStatus;
+        if (query.where?.status?.not && user.status === query.where.status.not) {
+          throw new FixturePrismaError('P2025');
+        }
         if (options.writeError) throw options.writeError;
         assignDefined(user, query.data);
         events.push('user.committed');
         return project(user, query.select);
       },
     },
-  }, { events, email: options.email, lookup: async (query) => project(user, query.select) });
-  return { ...harness, writes, reads, conflicts, get user() { return copy(user); } };
+  }, { events, email: options.email, bannedIdentity: options.bannedIdentity, lookup: async (query) => project(user, query.select) });
+  return { ...harness, writes, reads, conflicts, revokedChallenges, get user() { return copy(user); } };
 }
 
 check('loader blocks any non-allowlisted source and any import without an explicit mock', () => {
@@ -443,7 +486,7 @@ check('unchanged profile returns the public user without writing or notifying', 
 
 check('email replacement clears verification and notifies both previous and saved addresses', async (t) => {
   const f = profileFixture(t);
-  const result = await f.api.updateProfile(USER_ID, { email: NEW_EMAIL });
+  const result = await f.api.updateProfile(USER_ID, { email: NEW_EMAIL, currentPassword: CURRENT_PASSWORD });
   assert.deepEqual(f.writes[0].data, { email: NEW_EMAIL, emailVerified: null });
   assert.deepEqual(f.conflicts[0].where, { email: NEW_EMAIL, NOT: { id: USER_ID } });
   assert.equal(result.email, NEW_EMAIL);
@@ -451,11 +494,22 @@ check('email replacement clears verification and notifies both previous and save
   assert.deepEqual(f.email.mails.map((mail) => mail.to), [OLD_EMAIL, NEW_EMAIL]);
   assert.match(f.notices[0].message, /does not verify the new address/);
   assert.equal(f.user.emailVerified, null);
+  assert.equal(f.revokedChallenges.length, 1);
+  assert.deepEqual(f.revokedChallenges[0].where, { userId: USER_ID, consumedAt: null });
+});
+
+check('email changes reject a stolen session without the current password and revoke nothing', async (t) => {
+  const f = profileFixture(t);
+  await assert.rejects(f.api.updateProfile(USER_ID, { email: NEW_EMAIL }), { status: 403 });
+  await assert.rejects(f.api.updateProfile(USER_ID, { email: NEW_EMAIL, currentPassword: 'wrong-password' }), { status: 403 });
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.revokedChallenges.length, 0);
+  assert.equal(f.email.mails.length, 0);
 });
 
 check('adding the first profile email sends only to the new address', async (t) => {
   const f = profileFixture(t, { user: { email: null, emailVerified: null } });
-  await f.api.updateProfile(USER_ID, { email: NEW_EMAIL });
+  await f.api.updateProfile(USER_ID, { email: NEW_EMAIL, currentPassword: CURRENT_PASSWORD });
   assert.deepEqual(f.email.mails.map((mail) => mail.to), [NEW_EMAIL]);
 });
 
@@ -468,7 +522,7 @@ check('profile changes without an account email save without attempting SMTP', a
 });
 
 for (const [name, options, patch, status] of [
-  ['duplicate email', { duplicate: true }, { email: NEW_EMAIL }, 409],
+  ['duplicate email', { duplicate: true }, { email: NEW_EMAIL, currentPassword: CURRENT_PASSWORD }, 409],
   ['missing account', { user: null }, { name: 'Amina K.' }, 404],
   ['empty patch', {}, {}, 422],
 ]) {
@@ -484,7 +538,7 @@ for (const [name, options, patch, status] of [
 check('failed profile persistence sends no email and leaves the previous email verified', async (t) => {
   const failure = new Error('Fixture unique-constraint race');
   const f = profileFixture(t, { writeError: failure });
-  await assert.rejects(f.api.updateProfile(USER_ID, { email: NEW_EMAIL }), (error) => error === failure);
+  await assert.rejects(f.api.updateProfile(USER_ID, { email: NEW_EMAIL, currentPassword: CURRENT_PASSWORD }), (error) => error === failure);
   assert.equal(f.user.email, OLD_EMAIL);
   assert.equal(f.user.emailVerified.toISOString(), VERIFIED_AT.toISOString());
   assert.equal(f.notices.length, 0);
@@ -521,7 +575,7 @@ for (const [name, email] of [
 ]) {
   check(`saved profile still succeeds after ${name}`, async (t) => {
     const f = profileFixture(t, { email });
-    const result = await f.api.updateProfile(USER_ID, { email: NEW_EMAIL });
+    const result = await f.api.updateProfile(USER_ID, { email: NEW_EMAIL, currentPassword: CURRENT_PASSWORD });
     assert.equal(result.email, NEW_EMAIL);
     assert.equal(f.user.email, NEW_EMAIL);
     if (!email.createError) assert.deepEqual(f.email.rows.map((row) => row.status), ['FAILED', 'FAILED']);
@@ -915,6 +969,19 @@ const enums = loadTs('src/lib/validation/enums.ts', { '../geo-africa': geo });
 const common = loadTs('src/lib/validation/common.ts', { zod, './enums': enums });
 const validation = loadTs('src/lib/validation/auth.ts', { zod, './common': common, './enums': enums });
 
+check('registration and second-factor schemas require a valid device identity', () => {
+  const registration = {
+    name: 'Amina N.', phone: '+256772123456', email: OLD_EMAIL,
+    password: CURRENT_PASSWORD, acceptTerms: true,
+  };
+  assert.equal(validation.registerSchema.safeParse(registration).success, false);
+  assert.equal(validation.registerSchema.safeParse({ ...registration, deviceId: 'not-a-uuid' }).success, false);
+  assert.equal(validation.registerSchema.safeParse({ ...registration, deviceId: 'B67E3B6A-6E19-4B70-9D51-58E28C56F101', deviceFingerprint: 'abcdef0123456789' }).success, true);
+  assert.equal(validation.twoFactorChallengeSchema.safeParse({ provider: 'password', identifier: OLD_EMAIL, password: CURRENT_PASSWORD }).success, false);
+  assert.equal(validation.twoFactorChallengeSchema.safeParse({ provider: 'password', identifier: OLD_EMAIL, password: CURRENT_PASSWORD, deviceId: 'B67E3B6A-6E19-4B70-9D51-58E28C56F101' }).success, false);
+  assert.equal(validation.twoFactorChallengeSchema.safeParse({ provider: 'password', identifier: OLD_EMAIL, password: CURRENT_PASSWORD, deviceId: 'B67E3B6A-6E19-4B70-9D51-58E28C56F101', deviceFingerprint: 'abcdef0123456789' }).success, true);
+});
+
 check('real profile schema leaves omitted locale absent instead of defaulting to English', async (t) => {
   const patch = validation.updateProfileSchema.parse({ name: 'Amina K.' });
   assert.equal(patch.languageCode, undefined);
@@ -995,6 +1062,49 @@ function shopFixture(t, options = {}) {
   return { ...f, shops: f.loadShops(), writes, get shop() { return copy(shop); } };
 }
 
+function shopClosureFixture(t, options = {}) {
+  let shop = { ...SHOP, ...options.shop };
+  let archived = 0;
+  const database = {
+    order: { async count() { return 0; } },
+    payout: { async count() { return 0; } },
+    async $transaction(callback) {
+      const draft = copy(shop);
+      if (options.concurrentStatus) draft.status = options.concurrentStatus;
+      const result = await callback(strictMocks(t, {
+        shop: {
+          async update({ where, data, select }) {
+            if (where.status?.not && draft.status === where.status.not) throw new FixturePrismaError('P2025');
+            assignDefined(draft, data);
+            return project(draft, select);
+          },
+        },
+        product: { async updateMany() { archived += 1; return { count: 1 }; } },
+      }, 'shop-closure.transaction'));
+      shop = draft;
+      return result;
+    },
+  };
+  const f = serviceFixture(t, database);
+  return { ...f, shops: f.loadShops(), get shop() { return copy(shop); }, get archived() { return archived; } };
+}
+
+check('seller closure cannot overwrite a concurrent permanent shop ban', async (t) => {
+  const f = shopClosureFixture(t, { concurrentStatus: 'BANNED' });
+  await assert.rejects(f.shops.closeShop(f.shop), { status: 409 });
+  assert.equal(f.shop.status, 'ACTIVE');
+  assert.equal(f.archived, 0);
+  assert.equal(f.email.mails.length, 0);
+});
+
+check('seller closure archives products only after the shop is conditionally closed', async (t) => {
+  const f = shopClosureFixture(t);
+  await f.shops.closeShop(f.shop);
+  assert.equal(f.shop.status, 'CLOSED');
+  assert.equal(f.archived, 1);
+  assert.equal(f.email.rows[0].template, 'shop_closed');
+});
+
 for (const [name, action, template] of [
   ['details', (f) => f.shops.updateShop(f.shop, { tagline: 'New handmade collection' }), 'shop_updated'],
   ['vacation', (f) => f.shops.setVacationMode(f.shop, true), 'shop_vacation_changed'],
@@ -1044,22 +1154,37 @@ function otpFixture(t, options = {}) {
   const code = '123456';
   const phone = '+256772123456';
   let user = userRow({ status: 'PENDING_VERIFICATION', phoneVerified: null, emailVerified: null, ...options.user });
+  let otp = {
+    id: 'otp-fixture', attempts: options.attempts ?? 0, maxAttempts: 5,
+    consumedAt: options.consumedAt ?? null, expiresAt: new Date(Date.now() + 600000),
+    codeHash: crypto.createHmac('sha256', secret).update(`${phone}:${options.purpose ?? 'LOGIN'}:${code}`).digest('hex'),
+    createdAt: new Date(Date.now() - 120000),
+  };
+  const consumptions = [];
+  const sms = [];
   class ApiError extends Error {
     constructor(status, code, message) { super(message); this.status = status; this.code = code; }
   }
   const prisma = strictMocks(t, {
     phoneOtpCode: {
+      async create({ data }) { otp = { ...otp, ...copy(data) }; return copy(otp); },
       async findFirst() {
-        return options.expired ? null : {
-          id: 'otp-fixture', attempts: 0, maxAttempts: 5,
-          codeHash: crypto.createHmac('sha256', secret).update(`${phone}:LOGIN:${code}`).digest('hex'),
-        };
+        return options.expired || otp.consumedAt ? null : copy(otp);
       },
-      async update() { events.push('otp.updated'); },
+      async updateMany({ where, data }) {
+        consumptions.push(plain({ where, data }));
+        if (options.consumeCount !== undefined && options.consumeCount < 1) return { count: options.consumeCount };
+        if (where.consumedAt === null && otp.consumedAt) return { count: 0 };
+        if (data.attempts?.increment) otp.attempts += data.attempts.increment;
+        assignDefined(otp, { ...data, attempts: undefined });
+        events.push('otp.consumed');
+        return { count: 1 };
+      },
     },
     user: {
       async findUnique() { return copy(user); },
-      async update({ data }) {
+      async update({ where, data }) {
+        if (where.status?.notIn?.includes(options.concurrentStatus)) throw new FixturePrismaError('P2025');
         if (options.writeError) throw options.writeError;
         user = assignDefined(user, data);
         events.push('user.committed');
@@ -1068,24 +1193,54 @@ function otpFixture(t, options = {}) {
     },
   }, 'otp.prisma');
   const api = loadTs('src/lib/otp.ts', {
-    'server-only': {}, 'node:crypto': crypto, './prisma': { prisma },
-    './env': { env: () => ({ NEXTAUTH_SECRET: secret }) },
+    'server-only': {}, 'node:crypto': crypto, './prisma': { prisma, Prisma: prismaTypes },
+    './env': { env: () => ({ NEXTAUTH_SECRET: secret, NODE_ENV: 'production', OTP_TTL_SECONDS: 600, OTP_RESEND_COOLDOWN_SECONDS: 60, OTP_MAX_ATTEMPTS: 5 }) },
     './phone': { normalisePhone: () => ({ e164: phone }) },
-    './ids': {}, './sms': {}, './email': email, './http': { ApiError },
+    './ids': { newOtpCode: () => code }, './sms': { sendSms: async (input) => { sms.push(plain(input)); } }, './email': email, './http': { ApiError, tooManyRequests: (message) => Object.assign(new Error(message), { status: 429 }) },
+    './auth/device-identity': {
+      async assertNoBannedIdentifier() {
+        events.push('identity.checked');
+        if (options.bannedIdentity) throw Object.assign(new Error('Permanently banned'), { status: 403 });
+      },
+    },
   }, { Buffer });
-  return { api, email, events, params: { phone, code, purpose: 'LOGIN' }, get user() { return copy(user); } };
+  return { api, email, events, params: { phone, code, purpose: options.purpose ?? 'LOGIN' }, consumptions, sms, get user() { return copy(user); }, get otp() { return copy(otp); } };
 }
 
-check('first OTP verification notifies after activation without exposing the code', async (t) => {
-  const f = otpFixture(t);
+check('first registration OTP activates the phone without pretending it proved the email', async (t) => {
+  const f = otpFixture(t, { purpose: 'REGISTER' });
   await f.api.verifyOtp(f.params);
   assert.equal(f.user.status, 'ACTIVE');
   assert.ok(f.user.phoneVerified);
-  assert.ok(f.user.emailVerified);
+  assert.equal(f.user.emailVerified, null);
   assert.equal(f.email.rows[0].template, 'account_verified');
   assert.equal(f.email.mails.length, 1);
   noSensitiveText(f.email.mails, [f.params.code]);
   ordered(f.events, 'user.committed', 'notification.queued', `smtp.finish:${OLD_EMAIL}`);
+});
+
+check('a login OTP cannot activate an unverified registration', async (t) => {
+  const f = otpFixture(t);
+  await f.api.verifyOtp(f.params);
+  assert.equal(f.user.status, 'PENDING_VERIFICATION');
+  assert.ok(f.user.phoneVerified);
+  assert.equal(f.user.emailVerified, null);
+});
+
+for (const purpose of ['LOGIN', 'REGISTER']) {
+  check(`${purpose} primary OTP is sent only by SMS so email cannot satisfy both factors`, async (t) => {
+    const f = otpFixture(t, { purpose });
+    await f.api.requestOtp({ phone: f.params.phone, purpose });
+    assert.equal(f.sms.length, 1);
+    assert.equal(f.email.mails.length, 0);
+  });
+}
+
+check('non-authentication OTP may still be copied to email', async (t) => {
+  const f = otpFixture(t, { purpose: 'ORDER_CONFIRM' });
+  await f.api.requestOtp({ phone: f.params.phone, purpose: 'ORDER_CONFIRM' });
+  assert.equal(f.sms.length, 1);
+  assert.equal(f.email.mails.length, 1);
 });
 
 check('OTP login for an already verified account does not send a change alert for login timestamps', async (t) => {
@@ -1107,9 +1262,30 @@ for (const [label, options, override] of [
   });
 }
 
+check('a primary OTP cannot be consumed by concurrent requests', async (t) => {
+  const f = otpFixture(t, { consumeCount: 0 });
+  await assert.rejects(f.api.verifyOtp(f.params), { status: 410 });
+  assert.equal(f.otp.consumedAt, null);
+  assert.equal(f.user.status, 'PENDING_VERIFICATION');
+  assert.equal(f.email.mails.length, 0);
+});
+
+for (const status of ['SUSPENDED', 'BANNED', 'DELETED']) {
+  check(`OTP verification cannot reactivate a concurrently ${status.toLowerCase()} account`, async (t) => {
+    const f = otpFixture(t, { concurrentStatus: status });
+    await assert.rejects(f.api.verifyOtp(f.params), { status: 403 });
+    assert.equal(f.user.status, 'PENDING_VERIFICATION');
+    assert.equal(f.email.mails.length, 0);
+  });
+}
+
 function authFixture(t, options = {}) {
   const events = [];
-  const email = emailFixture(t, { events });
+  const challengeReads = [];
+  const createdChallenges = [];
+  const email = emailFixture(t, { events, config: options.emailConfig });
+  const crypto = require('node:crypto');
+  const secret = 'isolated-auth-fixture-key';
   let user = userRow({ status: 'ACTIVE', failedLoginCount: 7, lockedUntil: null, ...options.user });
   const prisma = strictMocks(t, {
     user: {
@@ -1121,19 +1297,87 @@ function authFixture(t, options = {}) {
         return copy(user);
       },
     },
+    twoFactorChallenge: {
+      async findFirst({ where }) { challengeReads.push(plain(where)); return options.latestChallenge ?? null; },
+      async create({ data }) {
+        events.push('challenge.created');
+        const row = { id: `challenge-fixture-${createdChallenges.length + 1}`, ...copy(data) };
+        createdChallenges.push(row);
+        return copy(row);
+      },
+      async update({ data }) { events.push('challenge.consumed'); return copy(data); },
+    },
   }, 'auth.prisma');
-  const { authOptions } = loadTs('src/lib/auth/options.ts', {
-    'server-only': {}, 'next-auth/providers/credentials': (config) => config,
-    '../prisma': { prisma }, './password': { verifyPassword: async () => Boolean(options.validPassword) },
-    '../otp': {}, '../env': { env: () => ({ NEXTAUTH_SECRET: 'isolated-auth-fixture-key' }) },
-    '../phone': { normalisePhone() { throw new Error('Email is not a phone'); } }, '../email': email,
-  });
-  return { email, events, login: () => authOptions.providers[1].authorize({ identifier: OLD_EMAIL, password: CURRENT_PASSWORD }) };
+  const api = loadTs('src/lib/services/two-factor.ts', {
+    'server-only': {}, 'node:crypto': crypto, '../prisma': { prisma, Prisma: prismaTypes },
+    '../env': { env: () => ({
+      NEXTAUTH_SECRET: secret, NODE_ENV: 'production', OTP_TTL_SECONDS: 600,
+      OTP_RESEND_COOLDOWN_SECONDS: 60, OTP_MAX_ATTEMPTS: 5,
+    }) },
+    '../ids': { newOtpCode: () => '123456' },
+    '../phone': { tryNormalisePhone: () => ({ ok: false }) },
+    '../auth/password': { verifyPassword: async () => Boolean(options.validPassword) },
+    '../auth/device-identity': {
+      deviceHashes: (input) => ({ deviceHash: 'device-hash', fingerprintHash: input.deviceFingerprint ? `fingerprint-${input.deviceFingerprint}` : 'fingerprint-hash' }),
+      assertNoBannedIdentifier: async () => {
+        events.push('identity.checked');
+        if (options.bannedIdentity) throw Object.assign(new Error('Permanently banned'), { status: 403 });
+      },
+      recordAccountIdentity: async () => { events.push('identity.recorded'); },
+    },
+    '../email': email,
+    '../http': {
+      ApiError: class ApiError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } },
+      unauthorized: (message) => Object.assign(new Error(message), { status: 401 }),
+      forbidden: (message) => Object.assign(new Error(message), { status: 403 }),
+      notFound: (message) => Object.assign(new Error(message), { status: 404 }),
+      serviceUnavailable: (message) => Object.assign(new Error(message), { status: 503 }),
+      tooManyRequests: (message) => Object.assign(new Error(message), { status: 429 }),
+    },
+  }, { Buffer });
+  return {
+    email, events, challengeReads, createdChallenges,
+    login: (device = { deviceId: 'fixture-device-id' }) => api.issuePasswordChallenge({ identifier: OLD_EMAIL, password: CURRENT_PASSWORD, device }),
+    phoneLogin: (device = { deviceId: 'fixture-device-id' }) => api.issueChallengeForVerifiedUser(USER_ID, device),
+  };
 }
+
+check('pending registration cannot request a password second-factor challenge', async (t) => {
+  const f = authFixture(t, { user: { status: 'PENDING_VERIFICATION' }, validPassword: true });
+  await assert.rejects(f.login(), { status: 401 });
+  assert.equal(f.email.mails.length, 0);
+  assert.equal(f.events.includes('challenge.created'), false);
+});
+
+check('a pending registration can recover through a phone-bound second-factor challenge', async (t) => {
+  const f = authFixture(t, { user: { status: 'PENDING_VERIFICATION', emailVerified: null } });
+  const ticket = await f.phoneLogin();
+  assert.equal(ticket.challengeId, 'challenge-fixture-1');
+  assert.equal(f.createdChallenges[0].provider, 'phone-otp');
+  assert.equal(f.challengeReads[0].provider, 'phone-otp');
+  assert.equal(f.email.rows[0].template, 'two_factor');
+});
+
+check('a suspended account cannot recover through the phone second-factor path', async (t) => {
+  const f = authFixture(t, { user: { status: 'SUSPENDED' } });
+  await assert.rejects(f.phoneLogin(), { status: 401 });
+  assert.equal(f.email.mails.length, 0);
+});
+
+check('second-factor cooldown lookup is scoped to the full device identity', async (t) => {
+  const f = authFixture(t, { validPassword: true });
+  await f.login({ deviceId: 'fixture-device-id', deviceFingerprint: 'abcdef0123456789' });
+  assert.deepEqual(f.challengeReads[0], {
+    userId: USER_ID,
+    provider: 'password',
+    deviceHash: 'device-hash',
+    fingerprintHash: 'fingerprint-abcdef0123456789',
+  });
+});
 
 check('crossing the failed-login threshold emails the owner after the lock is saved', async (t) => {
   const f = authFixture(t);
-  assert.equal(await f.login(), null);
+  await assert.rejects(f.login(), { status: 401 });
   assert.equal(f.email.rows[0].template, 'account_locked');
   noSensitiveText(f.email.mails, [CURRENT_PASSWORD]);
   ordered(f.events, 'user.committed', 'notification.queued');
@@ -1146,33 +1390,314 @@ for (const [label, options] of [
 ]) {
   check(`${label} does not produce duplicate account-change email`, async (t) => {
     const f = authFixture(t, options);
-    await f.login();
-    assert.equal(f.email.rows.length, 0);
+    await f.login().catch(() => {});
+    assert.equal(f.email.rows.some((row) => row.template === 'account_locked'), false);
   });
 }
 
+check('password primary credential never creates a NextAuth session without second-factor consumption', async () => {
+  const consumeCalls = [];
+  const { authOptions } = loadTs('src/lib/auth/options.ts', {
+    'server-only': {}, 'next-auth/providers/credentials': (config) => config,
+    '../env': { env: () => ({ NEXTAUTH_SECRET: 'fixture' }) },
+    './device-identity': { isBannedHash: async () => false },
+    '../services/two-factor': { consumeTwoFactorChallenge: async (input) => {
+      consumeCalls.push(copy(input));
+      return { id: USER_ID, role: 'BUYER', name: 'Buyer', phone: '+256772123456', email: OLD_EMAIL, deviceHash: 'device-hash', fingerprintHash: null };
+    } },
+  });
+  for (const provider of authOptions.providers) {
+    assert.deepEqual(Object.keys(provider.credentials), ['challengeId', 'code', 'deviceId', 'deviceFingerprint']);
+  }
+  assert.equal(await authOptions.providers[1].authorize({ identifier: OLD_EMAIL, password: CURRENT_PASSWORD }), null);
+  assert.equal(consumeCalls.length, 0);
+  const credentials = { challengeId: 'challenge-fixture', code: '123456', deviceId: 'fixture-device' };
+  await authOptions.providers[0].authorize(credentials);
+  await authOptions.providers[1].authorize(credentials);
+  assert.deepEqual(consumeCalls.map((call) => call.provider), ['phone-otp', 'password']);
+});
+
+check('a banned device session is expired and guarded session resolution rejects it', async () => {
+  const { authOptions } = loadTs('src/lib/auth/options.ts', {
+    'server-only': {}, 'next-auth/providers/credentials': (config) => config,
+    '../env': { env: () => ({ NEXTAUTH_SECRET: 'fixture' }) },
+    './device-identity': { isBannedHash: async () => true },
+    '../services/two-factor': { consumeTwoFactorChallenge: async () => null },
+  });
+  const session = await authOptions.callbacks.session({
+    session: { user: { id: USER_ID }, expires: '2099-01-01T00:00:00.000Z' },
+    token: { uid: USER_ID, deviceHash: 'banned-device', role: 'BUYER' },
+  });
+  assert.equal(session.expires, new Date(0).toISOString());
+});
+
+check('an undelivered second-factor challenge is consumed so the cooldown cannot trap sign-in', async (t) => {
+  const f = authFixture(t, { validPassword: true, emailConfig: { SMTP_HOST: '' } });
+  await assert.rejects(f.login(), { status: 503 });
+  ordered(f.events, 'challenge.created', 'challenge.consumed');
+});
+
+function twoFactorConsumeFixture(t, options = {}) {
+  const crypto = require('node:crypto');
+  const secret = 'second-factor-fixture-secret';
+  const device = { deviceId: 'B67E3B6A-6E19-4B70-9D51-58E28C56F101', deviceFingerprint: 'abcdef0123456789' };
+  const digest = (value) => crypto.createHmac('sha256', secret).update(`DEVICE:${value}`).digest('hex');
+  let user = userRow({ status: 'ACTIVE', failedLoginCount: 2, lockedUntil: null, ...options.user });
+  let challenge = {
+    id: 'challenge-fixture-0000000001', userId: USER_ID, provider: options.challengeProvider ?? 'password', email: OLD_EMAIL,
+    codeHash: crypto.createHmac('sha256', secret).update(`2fa:${USER_ID}:${OLD_EMAIL}:123456`).digest('hex'),
+    attempts: options.attempts ?? 0, maxAttempts: options.maxAttempts ?? 5,
+    deviceHash: digest(device.deviceId), fingerprintHash: digest(device.deviceFingerprint),
+    expiresAt: options.expiresAt ?? new Date(Date.now() + 600000), consumedAt: options.consumedAt ?? null,
+    createdAt: options.createdAt ?? new Date(),
+  };
+  const updates = [];
+  const resends = [];
+  const identities = [];
+  const prisma = strictMocks(t, {
+    user: {
+      async findUnique() { return copy(user); },
+      async update({ where, data }) {
+        if (options.concurrentStatus) user.status = options.concurrentStatus;
+        if (where.status?.in && !where.status.in.includes(user.status)) throw new FixturePrismaError('P2025');
+        updates.push(plain(data));
+        user = assignDefined(user, data);
+        return copy(user);
+      },
+    },
+    twoFactorChallenge: {
+      async findUnique() { return copy(challenge); },
+      async update({ data }) {
+        if (typeof data.attempts === 'number') challenge.attempts = data.attempts;
+        else if (data.attempts?.increment) challenge.attempts += data.attempts.increment;
+        const rest = { ...data };
+        delete rest.attempts;
+        assignDefined(challenge, rest);
+        return copy(challenge);
+      },
+      async updateMany({ where, data }) {
+        if (data.createdAt) {
+          resends.push(plain({ where, data }));
+          const live = challenge.consumedAt === null && challenge.expiresAt > new Date() && challenge.attempts < challenge.maxAttempts;
+          const count = options.resendCount ?? (live ? 1 : 0);
+          if (count === 1) challenge = assignDefined(challenge, data);
+          return { count };
+        }
+        assert.equal(where.consumedAt, null);
+        assert.equal(where.deviceHash, digest(device.deviceId));
+        const count = options.consumeCount ?? 1;
+        if (count === 1) challenge.consumedAt = data.consumedAt;
+        return { count };
+      },
+    },
+  }, 'two-factor.prisma');
+  const email = emailFixture(t);
+  const api = loadTs('src/lib/services/two-factor.ts', {
+    'server-only': {}, 'node:crypto': crypto, '../prisma': { prisma, Prisma: prismaTypes },
+    '../env': { env: () => ({ NEXTAUTH_SECRET: secret, NODE_ENV: 'production', OTP_TTL_SECONDS: 600, OTP_RESEND_COOLDOWN_SECONDS: 60, OTP_MAX_ATTEMPTS: 5 }) },
+    '../ids': { newOtpCode: () => '654321' },
+    '../phone': { tryNormalisePhone: () => ({ ok: false }) },
+    '../auth/password': { verifyPassword: async () => true },
+    '../auth/device-identity': {
+      deviceHashes: (input) => ({ deviceHash: digest(input.deviceId), fingerprintHash: input.deviceFingerprint ? digest(input.deviceFingerprint) : null }),
+      assertNoBannedIdentifier: async () => { if (options.bannedIdentity) throw Object.assign(new Error('Permanently banned'), { status: 403 }); },
+      recordAccountIdentity: async (userId, input) => { identities.push({ userId, input: copy(input) }); },
+    },
+    '../email': email,
+    '../http': {
+      ApiError: class ApiError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } },
+      unauthorized: (message) => Object.assign(new Error(message), { status: 401 }),
+      forbidden: (message) => Object.assign(new Error(message), { status: 403 }),
+      notFound: (message) => Object.assign(new Error(message), { status: 404 }),
+      serviceUnavailable: (message) => Object.assign(new Error(message), { status: 503 }),
+      tooManyRequests: (message) => Object.assign(new Error(message), { status: 429 }),
+    },
+  }, { Buffer });
+  return {
+    api, device, updates, resends, identities, email,
+    consume: (code = '123456', boundDevice = device, provider = challenge.provider) => api.consumeTwoFactorChallenge({ provider, challengeId: challenge.id, code, device: boundDevice }),
+    get challenge() { return copy(challenge); },
+    get user() { return copy(user); },
+  };
+}
+
+check('a correct second-factor code proves the current email address', async (t) => {
+  const f = twoFactorConsumeFixture(t, { user: { emailVerified: null } });
+  await f.consume();
+  assert.ok(f.user.emailVerified);
+});
+
+check('phone plus email verification activates a pending registration without a password', async (t) => {
+  const f = twoFactorConsumeFixture(t, {
+    challengeProvider: 'phone-otp',
+    user: { status: 'PENDING_VERIFICATION', emailVerified: null },
+  });
+  const verified = await f.consume('123456', f.device, 'phone-otp');
+  assert.equal(verified.id, USER_ID);
+  assert.equal(f.user.status, 'ACTIVE');
+  assert.ok(f.user.emailVerified);
+  assert.ok(f.user.lastLoginAt);
+});
+
+check('a second-factor challenge cannot switch sign-in providers', async (t) => {
+  const f = twoFactorConsumeFixture(t, { challengeProvider: 'phone-otp' });
+  await assert.rejects(f.consume('123456', f.device, 'password'), { status: 403 });
+  assert.equal(f.challenge.consumedAt, null);
+  assert.equal(f.identities.length, 0);
+});
+
+check('a concurrent permanent ban cannot be overwritten by second-factor completion', async (t) => {
+  const f = twoFactorConsumeFixture(t, { concurrentStatus: 'BANNED' });
+  await assert.rejects(f.consume(), { status: 401 });
+  assert.equal(f.user.status, 'BANNED');
+  assert.equal(f.user.lastLoginAt, undefined);
+});
+
+check('a correct device-bound second-factor code is consumed once and completes login', async (t) => {
+  const f = twoFactorConsumeFixture(t);
+  const verified = await f.consume();
+  assert.equal(verified.id, USER_ID);
+  assert.ok(f.challenge.consumedAt);
+  assert.equal(f.identities.length, 1);
+  assert.equal(f.user.failedLoginCount, 0);
+  assert.equal(f.user.lockedUntil, null);
+  assert.ok(f.user.lastLoginAt);
+  await assert.rejects(f.consume(), { status: 401 });
+});
+
+for (const [label, options, code, status] of [
+  ['wrong code', {}, '999999', 401],
+  ['expired code', { expiresAt: new Date(Date.now() - 1000) }, '123456', 401],
+  ['consumed code', { consumedAt: new Date() }, '123456', 401],
+  ['exhausted attempts', { attempts: 5 }, '123456', 429],
+  ['banned identifier', { bannedIdentity: true }, '123456', 403],
+  ['stale email after account email change', { user: { email: NEW_EMAIL } }, '123456', 401],
+  ['concurrent consumption', { consumeCount: 0 }, '123456', 401],
+]) {
+  check(`second-factor ${label} cannot complete sign-in`, async (t) => {
+    const f = twoFactorConsumeFixture(t, options);
+    await assert.rejects(f.consume(code), { status });
+    assert.equal(f.identities.length, 0);
+    assert.equal(f.user.lastLoginAt, undefined);
+  });
+}
+
+check('a second-factor challenge cannot be consumed by another device', async (t) => {
+  const f = twoFactorConsumeFixture(t);
+  await assert.rejects(f.consume('123456', { deviceId: 'C77E3B6A-6E19-4B70-9D51-58E28C56F101', deviceFingerprint: 'abcdef0123456789' }), { status: 403 });
+  assert.equal(f.challenge.consumedAt, null);
+  assert.equal(f.identities.length, 0);
+});
+
+check('a pending registration can resend its phone-bound email challenge without activating early', async (t) => {
+  const f = twoFactorConsumeFixture(t, {
+    challengeProvider: 'phone-otp',
+    user: { status: 'PENDING_VERIFICATION', emailVerified: null },
+    createdAt: new Date(Date.now() - 120000),
+  });
+  await f.api.resendTwoFactorChallenge({ challengeId: f.challenge.id, device: f.device });
+  assert.equal(f.user.status, 'PENDING_VERIFICATION');
+  assert.equal(f.user.emailVerified, null);
+  assert.equal(f.email.rows[0].template, 'two_factor');
+});
+
+check('second-factor resend enforces cooldown and the original device', async (t) => {
+  const cooling = twoFactorConsumeFixture(t);
+  await assert.rejects(cooling.api.resendTwoFactorChallenge({ challengeId: cooling.challenge.id, device: cooling.device }), { status: 429 });
+  const f = twoFactorConsumeFixture(t, { createdAt: new Date(Date.now() - 120000), attempts: 4 });
+  const ticket = await f.api.resendTwoFactorChallenge({ challengeId: f.challenge.id, device: f.device });
+  assert.equal(ticket.devCode, undefined);
+  assert.equal(f.challenge.attempts, 0);
+  assert.notEqual(f.challenge.codeHash, require('node:crypto').createHmac('sha256', 'second-factor-fixture-secret').update(`2fa:${USER_ID}:${OLD_EMAIL}:123456`).digest('hex'));
+  assert.equal(f.email.rows[0].template, 'two_factor');
+  await assert.rejects(f.api.resendTwoFactorChallenge({ challengeId: f.challenge.id, device: { ...f.device, deviceId: 'C77E3B6A-6E19-4B70-9D51-58E28C56F101' } }), { status: 403 });
+});
+
+for (const [label, options] of [
+  ['consumed', { consumedAt: new Date() }],
+  ['expired', { expiresAt: new Date(Date.now() - 1000) }],
+  ['exhausted', { attempts: 5 }],
+  ['stale email', { user: { email: NEW_EMAIL } }],
+]) {
+  check(`second-factor resend rejects a ${label} ticket without reviving it`, async (t) => {
+    const f = twoFactorConsumeFixture(t, { createdAt: new Date(Date.now() - 120000), ...options });
+    const before = f.challenge;
+    await assert.rejects(f.api.resendTwoFactorChallenge({ challengeId: f.challenge.id, device: f.device }), { status: 401 });
+    assert.equal(f.resends.length, label === 'stale email' ? 0 : 1);
+    assert.deepEqual(f.challenge, before);
+    assert.equal(f.email.mails.length, 0);
+  });
+}
+
+check('production second-factor tickets never expose the emailed code', async (t) => {
+  const f = authFixture(t, { validPassword: true });
+  const ticket = await f.login();
+  assert.equal(ticket.devCode, undefined);
+  assert.equal(f.email.rows[0].template, 'two_factor');
+  assert.equal(JSON.stringify(f.email.mails).includes(CURRENT_PASSWORD), false);
+});
+
 function moderationFixture(t, options = {}) {
   const events = [];
+  const snapshots = [];
+  const audits = [];
+  const bannedShopUpdates = [];
   let user = userRow({ status: 'PENDING_VERIFICATION', phoneVerified: null, emailVerified: null, ...options.user });
+  let shop = options.shop ? { ...SHOP, ...options.shop } : null;
   const database = {
     user: { async findUnique({ select }) { return project(user, select); } },
-    order: { async count() { return 0; } },
+    shop: { async findUnique({ select }) { return project(shop, select); } },
+    order: { async count() { return options.openOrders ?? 0; } },
     notification: { async create() { return { id: 'in-app-status' }; } },
     async $transaction(callback) {
-      const draft = copy(user);
+      const draftUser = copy(user);
+      const draftShop = shop ? copy(shop) : null;
+      if (options.concurrentStatus) draftUser.status = options.concurrentStatus;
+      if (options.concurrentShopStatus && draftShop) draftShop.status = options.concurrentShopStatus;
+      if (options.concurrentEmail) draftUser.email = options.concurrentEmail;
       const result = await callback(strictMocks(t, {
-        user: { async update({ data, select }) { assignDefined(draft, data); return project(draft, select); } },
-        auditLog: { async create() { return {}; } },
+        user: {
+          async update({ where, data, select }) {
+            if (where.status?.not && draftUser.status === where.status.not) throw new FixturePrismaError('P2025');
+            if (where.status?.notIn?.includes(draftUser.status)) throw new FixturePrismaError('P2025');
+            assignDefined(draftUser, data);
+            return project(draftUser, select);
+          },
+        },
+        shop: {
+          async findMany({ where, select }) {
+            if (!draftShop || draftShop.ownerId !== where.ownerId || draftShop.status === where.status.not) return [];
+            return [project(draftShop, select)];
+          },
+          async updateMany({ where, data }) {
+            if (!draftShop || draftShop.ownerId !== where.ownerId || draftShop.status === where.status.not) return { count: 0 };
+            bannedShopUpdates.push(plain({ where, data }));
+            assignDefined(draftShop, data);
+            events.push('shop.banned');
+            return { count: 1 };
+          },
+          async update({ where, data, select }) {
+            if (where.status?.not && draftShop.status === where.status.not) throw new FixturePrismaError('P2025');
+            assignDefined(draftShop, data);
+            return project(draftShop, select);
+          },
+        },
+        auditLog: { async create({ data }) { audits.push(plain(data)); return {}; } },
         notification: { async create() { return {}; } },
       }, 'moderation.transaction'));
       if (options.commitError) throw options.commitError;
-      user = draft;
+      user = draftUser;
+      shop = draftShop;
       events.push('transaction.committed');
       return result;
     },
   };
-  const f = serviceFixture(t, database, { events, email: options.email });
-  return { ...f, moderation: f.loadModeration() };
+  const f = serviceFixture(t, database, {
+    events,
+    email: options.email,
+    snapshotBan: (input) => snapshots.push(input),
+  });
+  return { ...f, moderation: f.loadModeration(), snapshots, audits, bannedShopUpdates, get user() { return copy(user); }, get shop() { return copy(shop); } };
 }
 
 check('admin verification sends a single email only after its audit transaction commits', async (t) => {
@@ -1199,11 +1724,12 @@ check('repeated admin verification rejects without a duplicate email', async (t)
 for (const status of ['ACTIVE', 'SUSPENDED', 'BANNED']) {
   check(`admin changing status to ${status} sends email after commit and survives SMTP failure`, async (t) => {
     const f = moderationFixture(t, { email: { sendMail: async () => { throw new Error('Fixture SMTP failure'); } } });
-    const result = await f.moderation.setUserStatus(USER_ID, { status, actorId: 'admin-fixture' });
+    const result = await f.moderation.setUserStatus(USER_ID, { status, reason: 'Fixture policy decision', actorId: 'admin-fixture' });
     assert.equal(result.status, status);
     assert.equal(f.email.rows[0].template, `user_${status.toLowerCase()}`);
     assert.equal(f.email.rows[0].status, 'FAILED');
-    ordered(f.events, 'transaction.committed', 'notify.start');
+    if (status === 'BANNED') ordered(f.events, 'ban.snapshotted', 'transaction.committed', 'notify.start');
+    else ordered(f.events, 'transaction.committed', 'notify.start');
   });
 }
 
@@ -1211,6 +1737,407 @@ check('unchanged admin account status sends no email', async (t) => {
   const f = moderationFixture(t, { user: { status: 'ACTIVE' } });
   await f.moderation.setUserStatus(USER_ID, { status: 'ACTIVE', actorId: 'admin-fixture' });
   assert.equal(f.email.mails.length, 0);
+});
+
+check('a permanently banned account cannot be restored by an admin', async (t) => {
+  const f = moderationFixture(t, { user: { status: 'BANNED', bannedAt: new Date() } });
+  await assert.rejects(f.moderation.setUserStatus(USER_ID, { status: 'ACTIVE', actorId: 'admin-fixture' }), { status: 409 });
+  assert.equal(f.email.mails.length, 0);
+  assert.equal(f.events.includes('transaction.committed'), false);
+});
+
+check('a permanent account ban requires a reason and staff accounts cannot be suspended', async (t) => {
+  const noReason = moderationFixture(t);
+  await assert.rejects(noReason.moderation.setUserStatus(USER_ID, { status: 'BANNED', actorId: 'admin-fixture' }), { status: 422 });
+  assert.equal(noReason.email.mails.length, 0);
+  const staff = moderationFixture(t, { user: { role: 'SUPER_ADMIN', status: 'ACTIVE' } });
+  await assert.rejects(staff.moderation.setUserStatus(USER_ID, { status: 'SUSPENDED', actorId: 'admin-fixture' }), { status: 422 });
+  assert.equal(staff.email.mails.length, 0);
+});
+
+check('a stale admin request cannot restore a concurrently banned account', async (t) => {
+  const f = moderationFixture(t, { user: { status: 'ACTIVE' }, concurrentStatus: 'BANNED' });
+  await assert.rejects(f.moderation.setUserStatus(USER_ID, { status: 'ACTIVE', actorId: 'admin-fixture' }), { status: 409 });
+  assert.equal(f.events.includes('transaction.committed'), false);
+  assert.equal(f.email.mails.length, 0);
+});
+
+check('admin verification cannot reactivate a concurrently banned or suspended account', async (t) => {
+  for (const status of ['BANNED', 'SUSPENDED']) {
+    const f = moderationFixture(t, { concurrentStatus: status });
+    await assert.rejects(f.moderation.verifyUserByAdmin(USER_ID, { actorId: 'admin-fixture' }), { status: 422 });
+    assert.equal(f.events.includes('transaction.committed'), false);
+    assert.equal(f.email.mails.length, 0);
+  }
+});
+
+check('an account ban snapshots the identifiers current inside its transaction', async (t) => {
+  const f = moderationFixture(t, { user: { status: 'ACTIVE' }, concurrentEmail: NEW_EMAIL });
+  await f.moderation.setUserStatus(USER_ID, { status: 'BANNED', reason: 'Fixture fraud review', actorId: 'admin-fixture' });
+  assert.equal(f.snapshots.length, 1);
+  assert.equal(f.snapshots[0].input.email, NEW_EMAIL);
+});
+
+check('a permanent account ban atomically closes every owned shop and records why', async (t) => {
+  const f = moderationFixture(t, { user: { status: 'ACTIVE' }, shop: { status: 'ACTIVE', kycStatus: 'APPROVED' } });
+  await f.moderation.setUserStatus(USER_ID, { status: 'BANNED', reason: 'Fixture fraud review', actorId: 'admin-fixture' });
+  assert.equal(f.user.status, 'BANNED');
+  assert.equal(f.shop.status, 'BANNED');
+  assert.equal(f.shop.vacationMode, false);
+  assert.match(f.shop.banReason, /Owner account permanently banned/);
+  assert.equal(f.bannedShopUpdates.length, 1);
+  assert.ok(f.audits.some((row) => row.entity === 'SHOP' && row.action === 'SHOP_BAN' && row.entityId === SHOP.id));
+  ordered(f.events, 'ban.snapshotted', 'shop.banned', 'transaction.committed');
+});
+
+check('a rolled-back account ban never leaves an owned shop closed', async (t) => {
+  const f = moderationFixture(t, {
+    user: { status: 'ACTIVE' },
+    shop: { status: 'ACTIVE', kycStatus: 'APPROVED' },
+    commitError: new Error('Fixture rollback'),
+  });
+  await assert.rejects(f.moderation.setUserStatus(USER_ID, { status: 'BANNED', reason: 'Fixture fraud review', actorId: 'admin-fixture' }), /rollback/);
+  assert.equal(f.user.status, 'ACTIVE');
+  assert.equal(f.shop.status, 'ACTIVE');
+  assert.equal(f.email.mails.length, 0);
+});
+
+check('a stale admin request cannot overwrite a concurrent permanent shop ban', async (t) => {
+  const f = moderationFixture(t, { shop: { status: 'ACTIVE', kycStatus: 'APPROVED' }, concurrentShopStatus: 'BANNED' });
+  await assert.rejects(f.moderation.setShopStatusByAdmin(SHOP.id, { status: 'ACTIVE', actorId: 'admin-fixture' }), { status: 409 });
+  assert.equal(f.shop.status, 'ACTIVE');
+  assert.equal(f.events.includes('transaction.committed'), false);
+  assert.equal(f.email.mails.length, 0);
+});
+
+check('a banned email or device cannot be adopted through a profile email change', async (t) => {
+  const f = profileFixture(t, { bannedIdentity: true });
+  await assert.rejects(f.api.updateProfile(USER_ID, { email: NEW_EMAIL, currentPassword: CURRENT_PASSWORD }), { status: 403 });
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.email.mails.length, 0);
+});
+
+check('a concurrent account ban blocks an in-flight profile update', async (t) => {
+  const f = profileFixture(t, { concurrentStatus: 'BANNED' });
+  await assert.rejects(f.api.updateProfile(USER_ID, { email: NEW_EMAIL, currentPassword: CURRENT_PASSWORD }), { status: 409 });
+  assert.equal(f.user.email, OLD_EMAIL);
+  assert.equal(f.email.mails.length, 0);
+});
+
+function shopReviewFixture(t, options = {}) {
+  let shop = {
+    id: SHOP.id, name: SHOP.name, ownerId: USER_ID, ownerEmail: OLD_EMAIL,
+    status: options.status ?? 'ACTIVE', negativeReviewCount: options.previousNegative ?? 9,
+  };
+  const writes = [];
+  const audits = [];
+  const notifications = [];
+  const locks = [];
+  const counts = [];
+  const tx = strictMocks(t, {
+    async $queryRaw(query) {
+      locks.push(query.values);
+      assert.match(query.text, /FOR UPDATE OF s/);
+      assert.equal(query.values[0], SHOP.id);
+      return [copy(shop)];
+    },
+    review: {
+      async aggregate({ where }) {
+        assert.equal(where.targetType, 'SHOP');
+        assert.equal(where.status, 'PUBLISHED');
+        return { _avg: { rating: options.average ?? 2 }, _count: { _all: options.ratingCount ?? 10 } };
+      },
+      async count({ where }) {
+        counts.push(plain(where));
+        return options.negative ?? 10;
+      },
+    },
+    shop: {
+      async update({ data }) {
+        writes.push(plain(data));
+        assignDefined(shop, data);
+        return copy(shop);
+      },
+    },
+    auditLog: { async create({ data }) { audits.push(plain(data)); return copy(data); } },
+    notification: { async create({ data }) { notifications.push(plain(data)); return copy(data); } },
+  }, 'reviews.transaction');
+  const Decimal = class Decimal {
+    constructor(value) { this.value = value; }
+    toDecimalPlaces(places) { return Number(this.value.toFixed(places)); }
+  };
+  const api = loadTs('src/lib/services/reviews.ts', {
+    'server-only': {},
+    '../prisma': { prisma: {}, Prisma: { Decimal, ...prismaTypes, sql: (strings, ...values) => ({ text: strings.join('?'), values }) } },
+    '../http': {
+      notFound: (message) => Object.assign(new Error(message), { status: 404 }),
+      forbidden: (message) => Object.assign(new Error(message), { status: 403 }),
+      conflict: (message) => Object.assign(new Error(message), { status: 409 }),
+      unprocessable: (message) => Object.assign(new Error(message), { status: 422 }),
+    },
+    '../email': { notifyAccountChange: async () => {} },
+  });
+  return { api, tx, writes, audits, notifications, locks, counts, get shop() { return copy(shop); } };
+}
+
+check('the tenth published negative shop review permanently bans the shop with a system audit', async (t) => {
+  const f = shopReviewFixture(t);
+  const notice = await f.api.recalculateShopRating(f.tx, SHOP.id);
+  assert.equal(notice.bannedNow, true);
+  assert.equal(f.shop.status, 'BANNED');
+  assert.equal(f.shop.negativeReviewCount, 10);
+  assert.equal(f.shop.vacationMode, false);
+  assert.ok(f.shop.bannedAt);
+  assert.equal(f.audits.length, 1);
+  assert.equal(f.audits[0].actorId, null);
+  assert.equal(f.audits[0].action, 'SHOP_BAN');
+  assert.equal(f.notifications[0].template, 'shop_banned');
+  assert.equal(f.locks.length, 1);
+  assert.deepEqual(f.counts[0], { shopId: SHOP.id, targetType: 'SHOP', status: 'PUBLISHED', rating: { lte: 2 } });
+});
+
+check('nine negative shop reviews do not ban a shop', async (t) => {
+  const f = shopReviewFixture(t, { negative: 9, previousNegative: 8, ratingCount: 9 });
+  const notice = await f.api.recalculateShopRating(f.tx, SHOP.id);
+  assert.equal(notice.bannedNow, false);
+  assert.equal(f.shop.status, 'ACTIVE');
+  assert.equal(f.shop.negativeReviewCount, 9);
+  assert.equal(f.audits.length, 0);
+  assert.equal(f.notifications.length, 0);
+});
+
+check('removing negative reviews never restores an automatically banned shop', async (t) => {
+  const f = shopReviewFixture(t, { status: 'BANNED', negative: 0, previousNegative: 10, ratingCount: 0, average: null });
+  const notice = await f.api.recalculateShopRating(f.tx, SHOP.id);
+  assert.equal(notice.bannedNow, false);
+  assert.equal(f.shop.status, 'BANNED');
+  assert.equal(f.shop.negativeReviewCount, 0);
+  assert.equal(Object.hasOwn(f.writes[0], 'bannedAt'), false);
+  assert.equal(f.audits.length, 0);
+});
+
+function createReviewFixture(t, options = {}) {
+  const creations = [];
+  const locks = [];
+  const Decimal = class Decimal {
+    constructor(value) { this.value = value; }
+    toDecimalPlaces(places) { return Number(this.value.toFixed(places)); }
+  };
+  const shop = {
+    id: SHOP.id, name: SHOP.name, ownerId: 'seller-other', ownerEmail: 'seller@example.test',
+    status: options.shopStatus ?? 'ACTIVE', negativeReviewCount: 0,
+  };
+  const tx = strictMocks(t, {
+    async $queryRaw(query) {
+      locks.push(plain(query));
+      if (query.text.includes('FOR UPDATE OF s')) return [copy(shop)];
+      return [{ status: options.transactionShopStatus ?? shop.status }];
+    },
+    review: {
+      async create({ data }) {
+        creations.push(plain(data));
+        if (options.uniqueViolation) throw new FixturePrismaError('P2002');
+        return {
+          ...copy(data), id: 'review-fixture', helpfulCount: 0, sellerReply: null,
+          sellerRepliedAt: null, createdAt: new Date(),
+          user: { id: USER_ID, name: 'Amina N.', avatarUrl: null },
+        };
+      },
+      async aggregate() { return { _avg: { rating: 2 }, _count: { _all: 1 } }; },
+      async count() { return 1; },
+    },
+    product: { async update() { return {}; } },
+    shop: { async update({ data }) { assignDefined(shop, data); return copy(shop); } },
+    auditLog: { async create() { return {}; } },
+    notification: { async create() { return {}; } },
+  }, 'create-review.transaction');
+  const prisma = strictMocks(t, {
+    product: {
+      async findUnique() {
+        return { id: 'product-fixture', shopId: SHOP.id, status: 'ACTIVE', deletedAt: null, shop: { ownerId: 'seller-other', status: shop.status } };
+      },
+    },
+    shop: { async findUnique() { return copy(shop); } },
+    review: { async findFirst() { return options.existing ? { id: 'existing-review' } : null; } },
+    order: { async findFirst() { return null; } },
+    async $transaction(callback) { return callback(tx); },
+  }, 'create-review.prisma');
+  const api = loadTs('src/lib/services/reviews.ts', {
+    'server-only': {},
+    '../prisma': { prisma, Prisma: { Decimal, ...prismaTypes, sql: (strings, ...values) => ({ text: strings.join('?'), values }) } },
+    '../http': {
+      notFound: (message) => Object.assign(new Error(message), { status: 404 }),
+      forbidden: (message) => Object.assign(new Error(message), { status: 403 }),
+      conflict: (message) => Object.assign(new Error(message), { status: 409 }),
+      unprocessable: (message) => Object.assign(new Error(message), { status: 422 }),
+    },
+    '../email': { notifyAccountChange: async () => {} },
+  });
+  return { api, creations, locks };
+}
+
+for (const [label, input, message] of [
+  ['product', { targetType: 'PRODUCT', productId: 'product-fixture' }, /already reviewed this item/],
+  ['shop', { targetType: 'SHOP', shopId: SHOP.id }, /already rated this shop/],
+]) {
+  check(`a concurrent duplicate ${label} review returns the existing conflict response`, async (t) => {
+    const f = createReviewFixture(t, { uniqueViolation: true });
+    await assert.rejects(f.api.createReview(USER_ID, { ...input, rating: 1, body: 'Fixture review', images: [] }), { status: 409, message });
+    assert.equal(f.creations.length, 1);
+  });
+}
+
+check('a review cannot be inserted after a concurrent permanent shop ban', async (t) => {
+  const f = createReviewFixture(t, { transactionShopStatus: 'BANNED' });
+  await assert.rejects(f.api.createReview(USER_ID, {
+    targetType: 'SHOP', shopId: SHOP.id, rating: 1, body: 'Fixture review', images: [],
+  }), { status: 403 });
+  assert.equal(f.creations.length, 0);
+  assert.equal(f.locks.length, 1);
+});
+
+function deviceIdentityFixture(t, options = {}) {
+  const crypto = require('node:crypto');
+  const secret = 'device-identity-fixture-secret';
+  const checks = [];
+  const legacyChecks = [];
+  const snapshots = [];
+  const locks = [];
+  const recordedIdentifiers = [];
+  const recordedDevices = [];
+  const tx = strictMocks(t, {
+    async $queryRaw() { locks.push(plain(options.userId ?? USER_ID)); return options.accountMissing ? [] : [{ status: options.accountStatus ?? 'ACTIVE' }]; },
+    accountIdentifier: {
+      async findMany() { return options.identifiers ?? []; },
+      async createMany({ data }) { recordedIdentifiers.push(plain(data)); return { count: data.length }; },
+    },
+    userDevice: {
+      async findMany() { return options.devices ?? []; },
+      async upsert({ create, update }) { recordedDevices.push(plain({ create, update })); return { id: 'device-row' }; },
+    },
+    bannedIdentifier: { async createMany({ data }) { snapshots.push(plain(data)); return { count: data.length }; } },
+  }, 'device-identity.transaction');
+  const prisma = strictMocks(t, {
+    bannedIdentifier: {
+      async findFirst({ where }) { checks.push(plain(where)); return options.banned ? { id: 'banned-fixture' } : null; },
+    },
+    user: {
+      async findFirst({ where }) { legacyChecks.push(plain(where)); return options.legacyBanned ? { id: USER_ID } : null; },
+    },
+    async $transaction(callback) { return callback(tx); },
+  }, 'device-identity.prisma');
+  const api = loadTs('src/lib/auth/device-identity.ts', {
+    'server-only': {}, 'node:crypto': crypto, '../prisma': { prisma, Prisma: { sql: (strings, ...values) => ({ strings, values }) } },
+    '../env': { env: () => ({ NEXTAUTH_SECRET: secret }) },
+    '../http': { forbidden: (message) => Object.assign(new Error(message), { status: 403 }) },
+  });
+  return { api, tx, checks, legacyChecks, snapshots, locks, recordedIdentifiers, recordedDevices, secret };
+}
+
+check('registration denylist checks normalized email, phone and stable device but not a shared fingerprint', async (t) => {
+  const f = deviceIdentityFixture(t, { banned: true });
+  await assert.rejects(f.api.assertNoBannedIdentifier({
+    email: ` ${NEW_EMAIL.toUpperCase()} `,
+    phone: '+256772123456',
+    device: { deviceId: 'B67E3B6A-6E19-4B70-9D51-58E28C56F101', deviceFingerprint: 'abcdef0123456789' },
+  }), { status: 403 });
+  assert.equal(f.checks.length, 1);
+  const conditions = f.checks[0].OR;
+  assert.deepEqual(conditions.map((condition) => condition.kind), ['EMAIL', 'PHONE', 'DEVICE']);
+  for (const condition of conditions) assert.match(condition.valueHash, /^[a-f0-9]{64}$/);
+});
+
+check('legacy banned accounts still deny their current email and phone before denylist backfill', async (t) => {
+  const f = deviceIdentityFixture(t, { legacyBanned: true });
+  await assert.rejects(f.api.assertNoBannedIdentifier({ email: NEW_EMAIL }), { status: 403 });
+  assert.deepEqual(f.legacyChecks[0], { status: 'BANNED', OR: [{ email: NEW_EMAIL }] });
+});
+
+check('an account ban snapshots historical and current identifiers without duplicates', async (t) => {
+  const historicalEmail = require('node:crypto').createHmac('sha256', 'device-identity-fixture-secret').update(`EMAIL:${OLD_EMAIL}`).digest('hex');
+  const historicalDevice = require('node:crypto').createHmac('sha256', 'device-identity-fixture-secret').update('DEVICE:old-device').digest('hex');
+  const f = deviceIdentityFixture(t, {
+    identifiers: [{ kind: 'EMAIL', valueHash: historicalEmail }],
+    devices: [{ deviceHash: historicalDevice, fingerprintHash: 'old-fingerprint-hash' }],
+  });
+  await f.api.snapshotPermanentBan(f.tx, USER_ID, {
+    email: OLD_EMAIL,
+    phone: '+256772123456',
+    device: { deviceId: 'new-device', deviceFingerprint: 'new-fingerprint' },
+  }, 'Fixture permanent ban');
+  assert.equal(f.snapshots.length, 1);
+  const rows = f.snapshots[0];
+  assert.equal(new Set(rows.map((row) => `${row.kind}:${row.valueHash}`)).size, rows.length);
+  assert.equal(rows.filter((row) => row.kind === 'EMAIL').length, 1);
+  assert.equal(rows.filter((row) => row.kind === 'PHONE').length, 1);
+  assert.equal(rows.filter((row) => row.kind === 'DEVICE').length, 2);
+  assert.ok(rows.every((row) => row.sourceUserId === USER_ID && row.reason === 'Fixture permanent ban'));
+});
+
+check('identity recording locks the account before saving identifiers and devices', async (t) => {
+  const f = deviceIdentityFixture(t);
+  await f.api.recordAccountIdentity(USER_ID, {
+    email: OLD_EMAIL,
+    phone: '+256772123456',
+    device: { deviceId: 'stable-device', deviceFingerprint: 'shared-browser-signal' },
+  });
+  assert.deepEqual(f.locks, [USER_ID]);
+  assert.equal(f.recordedIdentifiers[0].length, 2);
+  assert.equal(f.recordedDevices.length, 1);
+});
+
+for (const accountStatus of ['BANNED', 'DELETED']) {
+  check(`identity recording cannot commit after a concurrent ${accountStatus} account status`, async (t) => {
+    const f = deviceIdentityFixture(t, { accountStatus });
+    await assert.rejects(f.api.recordAccountIdentity(USER_ID, { email: OLD_EMAIL }), { status: 403 });
+    assert.equal(f.recordedIdentifiers.length, 0);
+    assert.equal(f.recordedDevices.length, 0);
+  });
+}
+
+function guardsFixture(t, options = {}) {
+  const prisma = strictMocks(t, {
+    user: {
+      async findUnique({ select }) {
+        return project(userRow({ role: options.role ?? 'SUPER_ADMIN', status: options.status ?? 'ACTIVE' }), select);
+      },
+    },
+    shop: { async findFirst() { return options.shop ?? null; } },
+  }, 'guards.prisma');
+  const api = loadTs('src/lib/auth/guards.ts', {
+    'server-only': {}, 'node:crypto': require('node:crypto'),
+    'next-auth': { getServerSession: async () => ({ user: { id: USER_ID } }) },
+    './options': { authOptions: {}, isAccessRevoked: (status) => ['PENDING_VERIFICATION', 'SUSPENDED', 'BANNED', 'DELETED'].includes(status) },
+    '../prisma': { prisma }, '../http': {
+      unauthorized: (message) => Object.assign(new Error(message), { status: 401 }),
+      forbidden: (message) => Object.assign(new Error(message), { status: 403 }),
+    },
+    '../env': { env: () => ({}) }, './device-identity': { isBannedHash: async () => false },
+  });
+  return api;
+}
+
+check('existing super admins can use admin tools without an active shop or seller profile', async (t) => {
+  const guards = guardsFixture(t);
+  assert.equal(guards.isAdminRole('ADMIN'), true);
+  assert.equal(guards.isAdminRole('SUPER_ADMIN'), true);
+  const admin = await guards.requireAdmin();
+  assert.equal(admin.role, 'SUPER_ADMIN');
+});
+
+check('a permanently banned shop cannot enter seller tools even for its owner', async (t) => {
+  const guards = guardsFixture(t, { role: 'SELLER', shop: { ...SHOP, status: 'BANNED' } });
+  await assert.rejects(guards.requireSellerShop(), { status: 403 });
+});
+
+check('a pending registration session is rejected until its phone OTP is confirmed', async (t) => {
+  const guards = guardsFixture(t, { status: 'PENDING_VERIFICATION' });
+  assert.equal(await guards.getSessionUser(), null);
+});
+
+check('a banned account session is rejected even when its JWT still carries an id', async (t) => {
+  const guards = guardsFixture(t, { status: 'BANNED' });
+  assert.equal(await guards.getSessionUser(), null);
 });
 
 for (const [label, decision, beforeDocument, settled] of [
@@ -1256,3 +2183,412 @@ for (const [label, decision, beforeDocument, settled] of [
     }
   });
 }
+
+check('KYC approval cannot reactivate a concurrently banned shop', async (t) => {
+  const f = serviceFixture(t, {
+    shop: { async findUnique() { return { ...SHOP, status: 'PENDING', kycStatus: 'UNDER_REVIEW' }; } },
+    kycDocument: { async findMany() { return [{ id: 'doc-fixture', status: 'SUBMITTED' }]; } },
+    async $transaction(callback) {
+      return callback(strictMocks(t, {
+        kycDocument: {
+          async updateMany() { return { count: 1 }; },
+          async findMany() { return [{ status: 'APPROVED' }]; },
+        },
+        shop: {
+          async update({ where }) {
+            assert.equal(where.status.not, 'BANNED');
+            throw new FixturePrismaError('P2025');
+          },
+        },
+        auditLog: { async create() { return {}; } },
+        notification: { async create() { return {}; } },
+      }, 'kyc-race.transaction'));
+    },
+  });
+  await assert.rejects(f.loadShops().decideKyc({
+    shopId: SHOP.id, documentIds: ['doc-fixture'], decision: 'APPROVE', reviewerId: 'admin-fixture',
+  }), { status: 409 });
+  assert.equal(f.email.mails.length, 0);
+});
+
+function meRouteFixture(t, options = {}) {
+  let user = userRow({ status: 'ACTIVE' });
+  const notices = [];
+  const prisma = strictMocks(t, {
+    order: { async count() { return 0; } },
+    shop: { async findFirst() { return null; } },
+    user: {
+      async update({ where, data, select }) {
+        if (options.concurrentBanned) {
+          assert.equal(where.status.not, 'BANNED');
+          throw new FixturePrismaError('P2025');
+        }
+        assignDefined(user, data);
+        return project(user, select);
+      },
+    },
+  }, 'me-route.prisma');
+  const http = {
+    withRoute: (handler) => handler,
+    jsonBody: (body, status = 200) => ({ body, status }),
+    readJson: async () => ({}),
+    privateCache: () => ({}),
+    conflict: (message) => Object.assign(new Error(message), { status: 409 }),
+    unprocessable: (message) => Object.assign(new Error(message), { status: 422 }),
+  };
+  const route = loadTs('src/app/api/me/route.ts', {
+    '@/lib/http': http,
+    '@/lib/auth/guards': { requireUser: async () => copy(user) },
+    '@/lib/services/accounts': { loadMe: async () => ({}), updateProfile: async () => ({}) },
+    '@/lib/validation/auth': { updateProfileSchema: {} },
+    '@/lib/prisma': { prisma, Prisma: prismaTypes },
+    '@/lib/email': { notifyAccountChange: async (input) => { notices.push(copy(input)); } },
+  });
+  return { route, notices, get user() { return copy(user); } };
+}
+
+check('account deletion cannot overwrite a concurrent permanent account ban', async (t) => {
+  const f = meRouteFixture(t, { concurrentBanned: true });
+  await assert.rejects(f.route.DELETE(new Request('http://fixture.test/api/me', { method: 'DELETE' })), { status: 409 });
+  assert.equal(f.user.status, 'ACTIVE');
+  assert.equal(f.notices.length, 0);
+});
+
+check('ordinary account deletion still scrubs identifiers and sends one closure notice', async (t) => {
+  const f = meRouteFixture(t);
+  const result = await f.route.DELETE(new Request('http://fixture.test/api/me', { method: 'DELETE' }));
+  assert.deepEqual(plain(result), { body: { closed: true }, status: 200 });
+  assert.equal(f.user.status, 'DELETED');
+  assert.equal(f.user.email, null);
+  assert.equal(f.notices.length, 1);
+});
+
+function testingGoodsSelection() {
+  return loadTs('prisma/seed-testing-goods.ts', {
+    'node:crypto': require('node:crypto'),
+    '@prisma/client': {
+      PrismaClient: class PrismaClient { async $disconnect() {} },
+      ProductStatus: { DRAFT: 'DRAFT' },
+      StockMovementReason: { PURCHASE_IN: 'PURCHASE_IN' },
+    },
+  }, { process: Object.freeze({ env: Object.freeze({}), argv: Object.freeze(['node', 'test-runner']) }) });
+}
+
+check('testing-goods selection is stable by shop id and preserves existing products', () => {
+  const { selectTestingGoods } = testingGoodsSelection();
+  const first = selectTestingGoods('shop-stable-id', []);
+  const second = selectTestingGoods('shop-stable-id', []);
+  assert.deepEqual(first.map((good) => good.slug), second.map((good) => good.slug));
+  assert.equal(first.length, 3);
+  assert.equal(new Set(first.map((good) => good.slug)).size, 3);
+
+  const existingSlugs = first.map((good) => `testing-${good.slug}`).reverse();
+  const preserved = selectTestingGoods('a-different-shop-id', existingSlugs);
+  assert.deepEqual(new Set(preserved.map((good) => `testing-${good.slug}`)), new Set(existingSlugs));
+
+  const partial = selectTestingGoods('shop-stable-id', [existingSlugs[0]]);
+  assert.equal(partial.length, 3);
+  assert.ok(partial.some((good) => `testing-${good.slug}` === existingSlugs[0]));
+  assert.equal(new Set(partial.map((good) => good.slug)).size, 3);
+});
+
+check('the migration adds active-review uniqueness and blocks mandatory 2FA without email', () => {
+  const sql = readFileSync(path.resolve(__dirname, 'prisma/migrations/20261126000000_permanent_bans_and_2fa/migration.sql'), 'utf8');
+  assert.match(sql, /CREATE UNIQUE INDEX "reviews_active_product_per_user_idx"/);
+  assert.match(sql, /CREATE UNIQUE INDEX "reviews_active_shop_per_user_idx"/);
+  assert.match(sql, /Mandatory email 2FA requires an email address/);
+  assert.match(sql, /"provider" TEXT NOT NULL DEFAULT 'password'/);
+});
+
+const commerceHttp = Object.fromEntries([
+  ['badRequest', 400], ['conflict', 409], ['forbidden', 403], ['notFound', 404], ['unprocessable', 422],
+].map(([name, status]) => [name, (message) => Object.assign(new Error(message), { status })]));
+const prismaSqlMock = { sql: (strings, ...values) => ({ strings, values }), join: (values) => values };
+
+function orderDetailRow(status = 'BANNED') {
+  return {
+    id: 'order-fixture', orderNumber: 'BZ-ORDER-1', groupId: 'group-fixture', status: 'AWAITING_CONFIRMATION', currency: 'UGX',
+    subtotalMinor: 10000n, discountMinor: 0n, shippingFeeMinor: 1000n, taxMinor: 1000n, platformFeeMinor: 1000n,
+    totalMinor: 11000n, amountPaidMinor: 0n, refundedMinor: 0n, shopId: SHOP.id, placedAt: new Date(), expiresAt: null,
+    trackingNumber: null, courierName: null, shipmentStatus: 'PENDING', districtId: 101, recipientName: 'Buyer',
+    recipientPhone: '+256772123456', buyerId: 'buyer-fixture', buyer: { id: 'buyer-fixture', name: 'Buyer', phone: '+256772123456' },
+    shop: { id: SHOP.id, name: SHOP.name, slug: SHOP.slug, ownerId: USER_ID, status },
+    items: [], payments: [], refunds: [], statusHistory: [], reviews: [], district: { name: 'Kampala' },
+    shippingAddressSnapshot: {}, deliveryNote: null, buyerNote: null, sellerNote: null, cancellationReason: null, estimatedDeliveryAt: null,
+  };
+}
+
+function ordersFixture(t, options = {}) {
+  const shopReads = [];
+  const locks = [];
+  const order = options.order ?? orderDetailRow(options.shopStatus ?? 'BANNED');
+  const tx = strictMocks(t, {
+    async $queryRaw() { locks.push(true); return [{ status: options.concurrentShopStatus ?? 'BANNED' }]; },
+  }, 'orders.transaction');
+  const prisma = strictMocks(t, {
+    shop: { async findMany({ where }) { shopReads.push(plain(where)); return []; } },
+    order: { async findUnique() { return copy(order); } },
+    async $transaction(callback) { return callback(tx); },
+  }, 'orders.prisma');
+  const api = loadTs('src/lib/services/orders.ts', {
+    'server-only': {}, '../prisma': { prisma, Prisma: prismaSqlMock }, '../http': commerceHttp,
+    '../money': { formatMoney: (value) => String(value) },
+    '../sms': { sendSms: async () => {}, orderDispatchedMessage: () => 'dispatched' },
+    '../otp': { assertOrderConfirmOtp: async () => {}, requestOtp: async () => {} },
+    '../phone': { maskPhone: (phone) => phone }, '../payments': { settlePaymentSuccess: async () => {} },
+    './orders-shared': { STALE_RESERVATION_MS: 1000 },
+    '../auth/guards': { isAdminRole: (role) => role === 'ADMIN' || role === 'SUPER_ADMIN' },
+  });
+  return { api, shopReads, locks, order: copy(order) };
+}
+
+const sellerUser = { id: USER_ID, role: 'SELLER', name: 'Seller', phone: null, email: OLD_EMAIL, preferredCurrency: 'UGX' };
+
+check('seller order listing excludes permanently banned shops', async (t) => {
+  const f = ordersFixture(t);
+  const result = await f.api.listOrders(sellerUser, { page: 1, perPage: 20 });
+  assert.deepEqual(f.shopReads[0], { ownerId: USER_ID, status: { not: 'BANNED' } });
+  assert.deepEqual(plain(result.orders), []);
+});
+
+check('a banned shop owner cannot read buyer order details while the buyer and admins still can', async (t) => {
+  const f = ordersFixture(t);
+  await assert.rejects(f.api.getOrderDetail(f.order.id, sellerUser), { status: 403 });
+  const buyer = { ...sellerUser, id: 'buyer-fixture', role: 'BUYER' };
+  assert.equal((await f.api.getOrderDetail(f.order.id, buyer)).buyerId, 'buyer-fixture');
+  const admin = { ...sellerUser, role: 'SUPER_ADMIN' };
+  assert.equal((await f.api.getOrderDetail(f.order.id, admin)).shopId, SHOP.id);
+});
+
+for (const action of ['transition', 'cancel']) {
+  check(`a concurrent shop ban blocks seller order ${action} inside the transaction`, async (t) => {
+    const f = ordersFixture(t, { shopStatus: 'ACTIVE', concurrentShopStatus: 'BANNED' });
+    const operation = action === 'transition'
+      ? f.api.sellerTransition({ orderId: f.order.id, user: sellerUser, to: 'CONFIRMED', consumedStock: false })
+      : f.api.cancelOrder({ orderId: f.order.id, user: sellerUser, reason: 'Seller cancelled', restock: false });
+    await assert.rejects(operation, { status: 403 });
+    assert.equal(f.locks.length, 1);
+  });
+}
+
+check('public product detail excludes a permanently banned shop', async (t) => {
+  const reads = [];
+  const prisma = strictMocks(t, {
+    product: { async findFirst({ where }) { reads.push(plain(where)); return null; } },
+  }, 'products.prisma');
+  const api = loadTs('src/lib/services/products.ts', {
+    'server-only': {}, '../prisma': { prisma, Prisma: {} }, '../http': commerceHttp,
+    '../slug': { productSlugTaken: async () => false, uniqueSlug: async () => 'slug' },
+    '../cloudinary': { thumbUrl: (url) => url, destroyAsset: async () => {} },
+    '../auth/guards': { assertMayListInCategory: async () => {} },
+  });
+  await assert.rejects(api.getProductForShop(SHOP.slug, 'testing-good'), { status: 404 });
+  assert.deepEqual(reads[0].shop.is, { slug: SHOP.slug, deletedAt: null, status: { not: 'BANNED' } });
+});
+
+function checkoutBanRaceFixture(t) {
+  const locks = [];
+  const cart = { id: 'cart-fixture', userId: USER_ID, status: 'ACTIVE', items: [{ variantId: 'variant-fixture', quantity: 1 }] };
+  const quote = {
+    currency: 'UGX', districtId: 101, districtName: 'Kampala', zone: { id: 1, code: 'KLA', name: 'Kampala' },
+    baskets: [{ shopId: SHOP.id, shopName: SHOP.name, currency: 'UGX', lines: [], cashOnDeliveryAllowed: true }],
+    totalMinor: 11000, discountMinor: 0, couponCode: null,
+  };
+  const tx = strictMocks(t, {
+    async $queryRaw() { locks.push(true); return [{ id: SHOP.id, status: 'BANNED', vacationMode: false, deletedAt: null }]; },
+  }, 'checkout.transaction');
+  const prisma = strictMocks(t, {
+    cart: { async findUnique() { return copy(cart); } },
+    payment: { async findUnique() { return null; } },
+    user: { async findUniqueOrThrow() { return { id: USER_ID, name: 'Buyer', phone: '+256772123456' }; } },
+    async $transaction(callback) { return callback(tx); },
+  }, 'checkout.prisma');
+  const api = loadTs('src/lib/services/checkout.ts', {
+    'server-only': {}, '../prisma': { prisma, Prisma: prismaSqlMock }, '../http': commerceHttp,
+    './pricing': { quoteBasket: async () => quote },
+    '../ids': {
+      newOrderGroupReference: () => 'group-ref', newOrderNumber: () => 'order-number', newTrackingNumber: () => 'tracking',
+      paymentExternalIdForKey: (key) => key, withUniqueRetry: (callback) => callback(),
+    },
+    '../phone': { currencyForRegion: () => 'UGX', tryNormalisePhone: () => ({ ok: true, phone: { region: 'UG' } }) },
+    '../env': { env: () => ({ COD_ENABLED: true, NODE_ENV: 'production' }) },
+    '../sms': { sendSms: async () => {} }, '../payments': { initiatePayment: async () => {} },
+    './orders-shared': { COD_TTL_MS: 1000, PAYMENT_TTL_MS: 1000, buildOrderSnapshot: () => ({}) },
+  });
+  return { api, locks };
+}
+
+check('checkout locks and rechecks shop status before reserving stock or creating an order', async (t) => {
+  const f = checkoutBanRaceFixture(t);
+  await assert.rejects(f.api.checkout({
+    userId: USER_ID, cartId: 'cart-fixture', address: {}, deliveryDistrictId: 101,
+    fulfilmentType: 'SELLER_DELIVERY', paymentProvider: 'CASH_ON_DELIVERY', idempotencyKey: 'fixture-idempotency-key',
+  }), { status: 409 });
+  assert.equal(f.locks.length, 1);
+});
+
+function paymentsFixture(t, options = {}) {
+  const events = [];
+  const transactions = [];
+  const providerCalls = [];
+  const created = [];
+  const payment = {
+    id: 'payment-fixture', orderId: 'order-fixture', purpose: 'ORDER', provider: 'MTN_MOMO', status: options.status ?? 'INITIATED',
+    amountMinor: 11000n, currency: 'UGX', payerPhone: '+256772123456', payerName: 'Buyer', externalId: 'external-fixture',
+    providerReference: null, clientCheckoutId: null, requestedAt: new Date(), expiresAt: null, failureCode: null,
+    failureReason: null, retryCount: options.retryCount ?? 0, completedAt: null, createdAt: new Date(),
+    rawRequest: null, rawResponse: null,
+    order: {
+      id: 'order-fixture', groupId: 'group-fixture', orderNumber: 'BZ-ORDER-1', currency: 'UGX',
+      buyer: { email: 'buyer@example.test' },
+    },
+  };
+  const rows = new Map([[payment.id, copy(payment)]]);
+  const shop = {
+    status: options.shopStatus ?? 'ACTIVE', ownerStatus: options.ownerStatus ?? 'ACTIVE',
+    deletedAt: options.deletedAt ?? null,
+  };
+  const adapter = {
+    async initiate(request) {
+      events.push('provider.start');
+      providerCalls.push(copy(request));
+      if (options.providerError) throw options.providerError;
+      return options.providerResult ?? {
+        status: 'PROCESSING', providerReference: 'provider-ref', clientToken: null, redirectUrl: null,
+        buyerInstruction: 'Approve the prompt', expiresAt: new Date(), failureReason: null, raw: { fixture: true },
+      };
+    },
+  };
+  const tx = strictMocks(t, {
+    async $queryRaw(query) {
+      events.push('shop.locked');
+      assert.match(query.strings.join('?'), /FOR UPDATE OF s/);
+      return options.missingOrder ? [] : [copy(shop)];
+    },
+    payment: {
+      async update({ where, data }) {
+        events.push('payment.updated');
+        const row = rows.get(where.id);
+        assert.ok(row, `Missing fixture payment ${where.id}`);
+        assignDefined(row, data);
+        return copy(row);
+      },
+    },
+  }, 'payments.transaction');
+  const prisma = strictMocks(t, {
+    payment: {
+      async findUnique({ where, select }) {
+        const row = rows.get(where.id);
+        return row ? project(row, select) : null;
+      },
+      async create({ data }) {
+        events.push('payment.created');
+        const row = {
+          ...copy(payment), ...copy(data), id: `payment-retry-${created.length + 1}`,
+          status: 'INITIATED', retryCount: 0, providerReference: null, clientCheckoutId: null,
+          requestedAt: new Date(), expiresAt: new Date(), failureCode: null, failureReason: null,
+          completedAt: null, createdAt: new Date(), rawRequest: null, rawResponse: null,
+        };
+        rows.set(row.id, row);
+        created.push(row);
+        return copy(row);
+      },
+      async update({ where, data }) {
+        events.push('payment.updated');
+        const row = rows.get(where.id);
+        assert.ok(row, `Missing fixture payment ${where.id}`);
+        assignDefined(row, data);
+        return copy(row);
+      },
+    },
+    async $transaction(callback, transactionOptions) {
+      transactions.push(copy(transactionOptions));
+      const snapshot = structuredClone([...rows]);
+      try {
+        const result = await callback(tx);
+        events.push('transaction.committed');
+        return result;
+      } catch (error) {
+        rows.clear();
+        for (const [id, row] of snapshot) rows.set(id, row);
+        events.push('transaction.rolled-back');
+        throw error;
+      }
+    },
+  }, 'payments.prisma');
+  const api = loadTs('src/lib/payments/index.ts', {
+    'server-only': {}, '../prisma': { prisma, Prisma: prismaSqlMock }, '../http': commerceHttp,
+    '../auth/guards': { isAdminRole: (role) => role === 'ADMIN' || role === 'SUPER_ADMIN' },
+    '../phone': { maskPhone: (phone) => phone }, '../env': { env: () => ({ NEXT_PUBLIC_APP_URL: 'https://fixture.test', MTN_MOMO_CALLBACK_BASE_URL: 'https://fixture.test' }) },
+    '../ids': { newPaymentExternalId: () => `external-retry-${created.length + 1}` },
+    './airtel-money': { airtelKenya: adapter, airtelUganda: adapter },
+    './cash-on-delivery': { cashOnDelivery: adapter }, './mtn-momo': { mtnMomo: adapter }, './stripe-card': { stripeCard: adapter },
+  });
+  return { api, events, transactions, providerCalls, created, rows };
+}
+
+for (const scenario of [
+  { label: 'banned shop', shopStatus: 'BANNED' },
+  { label: 'banned owner', ownerStatus: 'BANNED' },
+  { label: 'deleted owner', ownerStatus: 'DELETED' },
+  { label: 'deleted shop', deletedAt: new Date('2026-11-27T00:00:00Z') },
+]) {
+  check(`a ${scenario.label} cannot initiate a payment`, async (t) => {
+    const f = paymentsFixture(t, scenario);
+    await assert.rejects(f.api.initiatePayment('payment-fixture'), { status: 409 });
+    assert.equal(f.providerCalls.length, 0);
+    assert.equal(f.events.includes('payment.updated'), false);
+    ordered(f.events, 'shop.locked', 'transaction.rolled-back');
+  });
+}
+
+check('payment initiation holds the shop lock before calling the provider and persists its response', async (t) => {
+  const f = paymentsFixture(t);
+  const result = await f.api.initiatePayment('payment-fixture');
+  assert.equal(result.payment.status, 'PROCESSING');
+  assert.equal(result.payment.providerReference, 'provider-ref');
+  assert.equal(result.instruction, 'Approve the prompt');
+  assert.equal(f.providerCalls.length, 1);
+  ordered(f.events, 'shop.locked', 'provider.start', 'payment.updated', 'transaction.committed');
+  assert.deepEqual(f.transactions, [{ maxWait: 10000, timeout: 45000 }]);
+});
+
+check('an unknown provider outcome remains processing and commits inside the shop lock', async (t) => {
+  const f = paymentsFixture(t, { providerError: new Error('Fixture provider timeout') });
+  const result = await f.api.initiatePayment('payment-fixture');
+  assert.equal(result.payment.status, 'PROCESSING');
+  assert.match(result.payment.rawResponse.initiateError, /Fixture provider timeout/);
+  ordered(f.events, 'shop.locked', 'provider.start', 'payment.updated', 'transaction.committed');
+});
+
+check('payment initiation rejects a missing order before calling the provider', async (t) => {
+  const f = paymentsFixture(t, { missingOrder: true });
+  await assert.rejects(f.api.initiatePayment('payment-fixture'), { status: 404 });
+  assert.equal(f.providerCalls.length, 0);
+});
+
+check('a banned shop cannot create a replacement payment during retry', async (t) => {
+  const f = paymentsFixture(t, { status: 'FAILED', shopStatus: 'BANNED' });
+  await assert.rejects(f.api.retryPayment('payment-fixture', {}), { status: 409 });
+  assert.equal(f.created.length, 0);
+  assert.equal(f.providerCalls.length, 0);
+  assert.equal(f.rows.get('payment-fixture').retryCount, 0);
+  assert.deepEqual(f.transactions, [{ maxWait: 10000, timeout: 5000 }]);
+});
+
+check('an active shop retry creates and initiates one replacement payment', async (t) => {
+  const f = paymentsFixture(t, { status: 'FAILED' });
+  const result = await f.api.retryPayment('payment-fixture', { payerPhone: '+256772999999' });
+  assert.equal(result.payment.status, 'PROCESSING');
+  assert.equal(f.created.length, 1);
+  assert.equal(f.providerCalls.length, 1);
+  assert.equal(f.providerCalls[0].externalId, 'external-retry-1');
+  assert.equal(f.providerCalls[0].payerPhone, '+256772999999');
+  assert.equal(f.rows.get('payment-fixture').retryCount, 1);
+  assert.equal(f.rows.get('payment-fixture').status, 'CANCELLED');
+  ordered(f.events, 'shop.locked', 'transaction.committed', 'payment.created', 'payment.updated', 'shop.locked', 'provider.start');
+  assert.deepEqual(f.transactions, [
+    { maxWait: 10000, timeout: 5000 },
+    { maxWait: 10000, timeout: 45000 },
+  ]);
+});

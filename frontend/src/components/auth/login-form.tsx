@@ -4,9 +4,10 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { signIn } from 'next-auth/react';
 import Link from 'next/link';
-import { ArrowRight, KeyRound, MessageSquare, ShieldCheck } from 'lucide-react';
+import { ArrowRight, KeyRound, Mail, MessageSquare, ShieldCheck } from 'lucide-react';
 import { api, ApiFailure } from '@/lib/client/api';
 import { useCart } from '@/lib/client/cart-store';
+import { getDeviceIdentity } from '@/lib/client/device-identity';
 import { PhoneInput } from '@/components/auth/phone-input';
 import { Button } from '@/components/ui/button';
 import { TextField } from '@/components/ui/field';
@@ -14,6 +15,7 @@ import { cn } from '@/lib/cn';
 import type { AfricanCountryCode } from '@/lib/geo-africa';
 
 type Mode = 'code' | 'password';
+type DeviceIdentity = { deviceId: string; deviceFingerprint: string };
 
 interface OtpTicket {
   e164: string;
@@ -23,10 +25,15 @@ interface OtpTicket {
   message: string;
 }
 
-/**
- * Two doors, one session. The code path is what the market uses; the password path exists for
- * admin staff and for shops that insist on one — see `src/lib/auth/options.ts`.
- */
+interface TwoFactorTicket {
+  challengeId: string;
+  emailHint: string;
+  expiresInSeconds: number;
+  cooldownSeconds: number;
+  devCode?: string;
+  message: string;
+}
+
 export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
   const router = useRouter();
   const { mergeAfterSignIn, count } = useCart();
@@ -37,16 +44,28 @@ export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
   const [code, setCode] = useState('');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
+  const [device, setDevice] = useState<DeviceIdentity | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [ticket, setTicket] = useState<OtpTicket | null>(null);
+  const [challenge, setChallenge] = useState<TwoFactorTicket | null>(null);
+  const [secondFactorCode, setSecondFactorCode] = useState('');
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    void getDeviceIdentity().then(setDevice).catch(() => setError('This browser could not create a secure device identity.'));
+  }, []);
 
   useEffect(() => {
     if (secondsLeft <= 0) return;
     const timer = setTimeout(() => setSecondsLeft((value) => value - 1), 1000);
     return () => clearTimeout(timer);
   }, [secondsLeft]);
+
+  function requireDevice() {
+    if (device) return device;
+    throw new Error('Device identity is not ready yet');
+  }
 
   async function sendCode() {
     if (busy || phone.trim().length < 9) return;
@@ -57,6 +76,7 @@ export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
         phone,
         purpose: 'LOGIN',
         defaultRegion: region,
+        ...requireDevice(),
       });
       setTicket(result);
       setSecondsLeft(result.cooldownSeconds);
@@ -67,21 +87,45 @@ export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
     }
   }
 
-  async function finishSignIn(provider: 'phone-otp' | 'password', credentials: Record<string, string>) {
+  async function requestSecondFactor(provider: 'phone-otp' | 'password', credentials: Record<string, string>) {
     setBusy(true);
     setError(null);
     try {
-      const result = await signIn(provider, { ...credentials, redirect: false });
+      const result = await api.post<TwoFactorTicket>('/api/auth/2fa/challenge', {
+        provider,
+        ...credentials,
+        ...requireDevice(),
+      });
+      setChallenge(result);
+      setSecondFactorCode('');
+      setSecondsLeft(result.cooldownSeconds);
+    } catch (failure) {
+      setError(failure instanceof ApiFailure ? failure.message : 'Could not start the second-factor check');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function finishSignIn(provider: 'phone-otp' | 'password') {
+    if (!challenge || !device) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await signIn(provider, {
+        challengeId: challenge.challengeId,
+        code: secondFactorCode,
+        ...device,
+        redirect: false,
+      });
       if (!result || result.error) {
         setError(
           result?.error === 'CredentialsSignin'
-            ? 'Your sign-in details did not match. Check them and try again.'
+            ? 'That second-factor code did not match. Check your email and try again.'
             : 'Sign-in failed. Try again, or request a new code.',
         );
         return;
       }
 
-      // A basket filled while browsing as a guest must survive the login that follows it.
       if (count > 0) await mergeAfterSignIn();
       router.replace(callbackUrl);
       router.refresh();
@@ -92,6 +136,31 @@ export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
     }
   }
 
+  async function resendSecondFactor() {
+    if (!challenge) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await api.post<TwoFactorTicket>('/api/auth/2fa/resend', {
+        challengeId: challenge.challengeId,
+        ...requireDevice(),
+      });
+      setChallenge(result);
+      setSecondFactorCode('');
+      setSecondsLeft(result.cooldownSeconds);
+    } catch (failure) {
+      setError(failure instanceof ApiFailure ? failure.message : 'Could not resend the second-factor code');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function resetSecondFactor() {
+    setChallenge(null);
+    setSecondFactorCode('');
+    setError(null);
+  }
+
   return (
     <div className="auth-card mx-auto max-w-lg">
       <div className="mb-7 flex items-center justify-between">
@@ -100,30 +169,38 @@ export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
           <ShieldCheck className="size-5" aria-hidden="true" />
         </span>
       </div>
-      <h1 className="text-3xl font-semibold tracking-tight text-bemz-950 sm:text-4xl">Welcome back</h1>
-      <p className="mt-3 text-sm leading-relaxed text-ink-600">Sign in to your African marketplace.</p>
+      <h1 className="text-3xl font-semibold tracking-tight text-bemz-950 sm:text-4xl">
+        {challenge ? 'Check your email' : 'Welcome back'}
+      </h1>
+      <p className="mt-3 text-sm leading-relaxed text-ink-600">
+        {challenge ? challenge.message : 'Sign in to your African marketplace.'}
+      </p>
 
-      <div role="group" aria-label="Sign-in method" className="mt-8 grid grid-cols-2 gap-1 rounded-xl bg-bemz-50/80 p-1.5">
-        {(['code', 'password'] as Mode[]).map((option) => (
-          <button
-            key={option}
-            type="button"
-            aria-pressed={mode === option}
-            disabled={busy}
-            onClick={() => {
-              setMode(option);
-              setError(null);
-            }}
-            className={cn(
-              'flex min-h-11 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium transition-colors disabled:opacity-60 min-[400px]:gap-2 min-[400px]:text-sm',
-              mode === option ? 'bg-white text-bemz-950 shadow-sm' : 'text-ink-600 hover:text-bemz-800',
-            )}
-          >
-            {option === 'code' ? <MessageSquare className="size-4" aria-hidden="true" /> : <KeyRound className="size-4" aria-hidden="true" />}
-            {option === 'code' ? 'One-time code' : 'Password'}
-          </button>
-        ))}
-      </div>
+      {!challenge && (
+        <div role="group" aria-label="Sign-in method" className="mt-8 grid grid-cols-2 gap-1 rounded-xl bg-bemz-50/80 p-1.5">
+          {(['code', 'password'] as Mode[]).map((option) => (
+            <button
+              key={option}
+              type="button"
+              aria-pressed={mode === option}
+              disabled={busy}
+              onClick={() => {
+                setMode(option);
+                setTicket(null);
+                setCode('');
+                setError(null);
+              }}
+              className={cn(
+                'flex min-h-11 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-2 text-xs font-medium transition-colors disabled:opacity-60 min-[400px]:gap-2 min-[400px]:text-sm',
+                mode === option ? 'bg-white text-bemz-950 shadow-sm' : 'text-ink-600 hover:text-bemz-800',
+              )}
+            >
+              {option === 'code' ? <MessageSquare className="size-4" aria-hidden="true" /> : <KeyRound className="size-4" aria-hidden="true" />}
+              {option === 'code' ? 'One-time code' : 'Password'}
+            </button>
+          ))}
+        </div>
+      )}
 
       {error && (
         <p role="alert" className="mt-4 rounded-lg bg-clay-50 px-3 py-2 text-sm text-clay-800">
@@ -131,14 +208,55 @@ export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
         </p>
       )}
 
-      {mode === 'code' ? (
+      {challenge ? (
+        <form
+          className="mt-6 space-y-5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (secondFactorCode.length === 6 && !busy) void finishSignIn(mode === 'code' ? 'phone-otp' : 'password');
+          }}
+        >
+          <div className="flex items-start gap-3 rounded-xl border border-bemz-100 bg-bemz-50/60 p-4">
+            <Mail className="mt-0.5 size-5 shrink-0 text-bemz-800" aria-hidden="true" />
+            <p className="text-sm text-ink-600">
+              We sent a 6-digit second-factor code to <span className="font-medium text-ink-900">{challenge.emailHint}</span>.
+            </p>
+          </div>
+          <TextField
+            label="Second-factor code"
+            name="secondFactorCode"
+            value={secondFactorCode}
+            onChange={(event) => setSecondFactorCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            disabled={busy}
+            required
+            autoFocus
+            placeholder="000000"
+            hint={challenge.devCode ? `Development mode — the code is ${challenge.devCode}.` : 'This code is valid for a few minutes.'}
+          />
+          <div className="flex items-center gap-3">
+            <Button block size="lg" className="rounded-xl bg-bemz-800 hover:bg-bemz-900" type="submit" loading={busy} disabled={secondFactorCode.length !== 6}>
+              Finish sign in <ArrowRight className="size-4" aria-hidden="true" />
+            </Button>
+            <Button variant="ghost" size="lg" type="button" disabled={secondsLeft > 0 || busy} onClick={resendSecondFactor}>
+              {secondsLeft > 0 ? `${secondsLeft}s` : 'Resend'}
+            </Button>
+          </div>
+          <button type="button" disabled={busy} onClick={resetSecondFactor} className="min-h-11 text-sm text-bemz-800 underline disabled:opacity-60">
+            Use different sign-in details
+          </button>
+        </form>
+      ) : mode === 'code' ? (
         <form
           className="mt-6 space-y-5"
           onSubmit={(event) => {
             event.preventDefault();
             if (busy) return;
             if (ticket) {
-              if (code.length === 6) void finishSignIn('phone-otp', { phone: ticket.e164, code });
+              if (code.length === 6) {
+                void requestSecondFactor('phone-otp', { phone: ticket.e164, code, defaultRegion: region });
+              }
             } else {
               void sendCode();
             }
@@ -147,7 +265,7 @@ export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
           <PhoneInput value={phone} onChange={setPhone} region={region} onRegionChange={setRegion} disabled={busy || Boolean(ticket)} />
 
           {!ticket ? (
-            <Button block size="lg" className="rounded-xl bg-bemz-800 hover:bg-bemz-900" loading={busy} disabled={phone.trim().length < 9} type="submit">
+            <Button block size="lg" className="rounded-xl bg-bemz-800 hover:bg-bemz-900" loading={busy} disabled={phone.trim().length < 9 || !device} type="submit">
               Continue with code <ArrowRight className="size-4" aria-hidden="true" />
             </Button>
           ) : (
@@ -172,8 +290,8 @@ export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
               />
 
               <div className="flex items-center gap-3">
-                <Button block size="lg" className="rounded-xl bg-bemz-800 hover:bg-bemz-900" type="submit" loading={busy} disabled={code.length !== 6}>
-                  Sign in <ArrowRight className="size-4" aria-hidden="true" />
+                <Button block size="lg" className="rounded-xl bg-bemz-800 hover:bg-bemz-900" type="submit" loading={busy} disabled={code.length !== 6 || !device}>
+                  Continue <ArrowRight className="size-4" aria-hidden="true" />
                 </Button>
                 <Button variant="ghost" size="lg" type="button" disabled={secondsLeft > 0 || busy} onClick={sendCode}>
                   {secondsLeft > 0 ? `${secondsLeft}s` : 'Resend'}
@@ -191,7 +309,7 @@ export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
           className="mt-6 space-y-5"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!busy) void finishSignIn('password', { identifier, password });
+            if (!busy) void requestSecondFactor('password', { identifier, password });
           }}
         >
           <TextField
@@ -214,8 +332,8 @@ export function LoginForm({ callbackUrl = '/' }: { callbackUrl?: string }) {
             disabled={busy}
             required
           />
-          <Button block size="lg" className="rounded-xl bg-bemz-800 hover:bg-bemz-900" type="submit" loading={busy}>
-            Sign in <ArrowRight className="size-4" aria-hidden="true" />
+          <Button block size="lg" className="rounded-xl bg-bemz-800 hover:bg-bemz-900" type="submit" loading={busy} disabled={!device}>
+            Continue <ArrowRight className="size-4" aria-hidden="true" />
           </Button>
         </form>
       )}

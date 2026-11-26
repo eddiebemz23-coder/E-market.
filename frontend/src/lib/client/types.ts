@@ -36,9 +36,9 @@ export type PaymentStatus =
 export type FulfilmentType = 'SELLER_DELIVERY' | 'SELLER_SELF_DELIVERY' | 'BUYER_PICKUP' | 'DIGITAL';
 export type ProductStatus = 'DRAFT' | 'PENDING_REVIEW' | 'ACTIVE' | 'REJECTED' | 'ARCHIVED';
 export type ProductCondition = 'NEW' | 'USED' | 'REFURBISHED';
-export type ShopStatus = 'PENDING' | 'ACTIVE' | 'SUSPENDED' | 'CLOSED';
+export type ShopStatus = 'PENDING' | 'ACTIVE' | 'SUSPENDED' | 'CLOSED' | 'BANNED';
 export type KycStatus = 'NOT_SUBMITTED' | 'SUBMITTED' | 'UNDER_REVIEW' | 'APPROVED' | 'REJECTED';
-export type UserRole = 'BUYER' | 'SELLER' | 'ADMIN';
+export type UserRole = 'BUYER' | 'SELLER' | 'ADMIN' | 'SUPER_ADMIN';
 
 export interface Paged<T> {
   items: T[];

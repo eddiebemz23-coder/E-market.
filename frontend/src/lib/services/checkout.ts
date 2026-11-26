@@ -1,5 +1,5 @@
 import 'server-only';
-import { prisma, type CurrencyCode, type OrderStatus, type PaymentProvider, type Prisma, type ShippingAddress } from '../prisma';
+import { Prisma, prisma, type CurrencyCode, type OrderStatus, type PaymentProvider, type ShippingAddress } from '../prisma';
 import { badRequest, conflict, notFound, unprocessable } from '../http';
 import { quoteBasket, type BasketQuote } from './pricing';
 import { newOrderGroupReference, newOrderNumber, newTrackingNumber, paymentExternalIdForKey, withUniqueRetry } from '../ids';
@@ -223,6 +223,16 @@ export async function checkout(input: CheckoutInput): Promise<CheckoutResult> {
     const orderNumbers = quote.baskets.map(() => newOrderNumber(countryCode));
 
     return prisma.$transaction(async (tx) => {
+      const shopIds = quote.baskets.map((basket) => basket.shopId);
+      const shops = await tx.$queryRaw<Array<{ id: string; status: string; vacationMode: boolean; deletedAt: Date | null }>>(Prisma.sql`
+        SELECT "id", "status", "vacationMode", "deletedAt"
+          FROM "shops"
+         WHERE "id" IN (${Prisma.join(shopIds)})
+           FOR UPDATE
+      `);
+      if (shops.length !== shopIds.length || shops.some((shop) => shop.status !== 'ACTIVE' || shop.vacationMode || shop.deletedAt)) {
+        throw conflict('One of the shops is no longer available — refresh your basket and try again');
+      }
       await reserveStock(
         tx,
         quote.baskets.flatMap((basket) => basket.lines.map((line) => ({ variantId: line.variantId, quantity: line.quantity }))),

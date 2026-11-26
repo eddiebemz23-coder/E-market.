@@ -1,7 +1,7 @@
 import 'server-only';
-import { prisma, type CurrencyCode, type Payment, type PaymentProvider, type PaymentStatus } from '../prisma';
-import { badRequest, forbidden, notFound, unprocessable } from '../http';
-import type { AuthenticatedUser } from '../auth/guards';
+import { Prisma, prisma, type CurrencyCode, type Payment, type PaymentProvider, type PaymentStatus } from '../prisma';
+import { badRequest, conflict, forbidden, notFound, unprocessable } from '../http';
+import { isAdminRole, type AuthenticatedUser } from '../auth/guards';
 import { maskPhone } from '../phone';
 import { airtelKenya, airtelUganda } from './airtel-money';
 import { cashOnDelivery } from './cash-on-delivery';
@@ -104,7 +104,7 @@ export async function loadPaymentForBuyer(paymentId: string, user: Authenticated
   });
   if (!payment) throw notFound('That payment no longer exists');
   if (!payment.order) throw notFound('That payment is not attached to an order');
-  if (payment.order.buyerId !== user.id && user.role !== 'ADMIN') throw forbidden('This payment is not yours');
+  if (payment.order.buyerId !== user.id && !isAdminRole(user.role)) throw forbidden('This payment is not yours');
 
   return payment;
 }
@@ -139,6 +139,28 @@ export async function createPayment(params: {
 
 function terminal(status: PaymentStatus): boolean {
   return status === 'SUCCEEDED' || status === 'FAILED' || status === 'CANCELLED' || status === 'EXPIRED' || status === 'REFUNDED';
+}
+
+async function withPayableShop<T>(
+  orderId: string,
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+  timeoutMs = 5_000,
+): Promise<T> {
+  return prisma.$transaction(async (tx) => {
+    const [shop] = await tx.$queryRaw<Array<{ status: string; ownerStatus: string; deletedAt: Date | null }>>(Prisma.sql`
+      SELECT s."status", u."status" AS "ownerStatus", s."deletedAt"
+        FROM "orders" o
+        JOIN "shops" s ON s."id" = o."shopId"
+        JOIN "users" u ON u."id" = s."ownerId"
+       WHERE o."id" = ${orderId}
+         FOR UPDATE OF s
+    `);
+    if (!shop) throw notFound('That order no longer exists');
+    if (shop.status === 'BANNED' || shop.ownerStatus === 'BANNED' || shop.ownerStatus === 'DELETED' || shop.deletedAt) {
+      throw conflict('This shop is permanently banned — payment is no longer available');
+    }
+    return work(tx);
+  }, { maxWait: 10_000, timeout: timeoutMs });
 }
 
 function instructionFor(result: ChargeResult, provider: PaymentProvider): string {
@@ -179,43 +201,49 @@ export async function initiatePayment(paymentId: string): Promise<{ payment: Pay
     callbackUrl: `${env().MTN_MOMO_CALLBACK_BASE_URL}/payments`,
   };
 
-  let result: ChargeResult;
-  try {
-    result = await adapter.initiate(request);
-  } catch (error) {
-    // Network unknown: keep PENDING so a later poll/webhook can settle it.
-    const updated = await prisma.payment.update({
+  const outcome = await withPayableShop(payment.order.id, async (tx) => {
+    let result: ChargeResult | null = null;
+    try {
+      result = await adapter.initiate(request);
+    } catch (error) {
+      // Network unknown: keep PENDING so a later poll/webhook can settle it.
+      const updated = await tx.payment.update({
+        where: { id: payment.id },
+        data: { status: 'PROCESSING', rawResponse: { initiateError: String(error) } },
+      });
+      return { result, updated };
+    }
+
+    const updated = await tx.payment.update({
       where: { id: payment.id },
-      data: { status: 'PROCESSING', rawResponse: { initiateError: String(error) } },
-    });
-    return { payment: updated, instruction: 'We sent the payment request. Check your phone, then refresh this page.', redirectUrl: null };
-  }
-
-  const updated = await prisma.payment.update({
-    where: { id: payment.id },
-    data: {
-      status: result.status,
-      providerReference: result.providerReference,
-      clientCheckoutId: result.clientToken,
-      expiresAt: result.expiresAt,
-      failureCode: result.failureReason ? 'PROVIDER_REJECTED' : null,
-      failureReason: result.failureReason,
-      rawRequest: {
-        externalId: request.externalId,
-        amountMinor: request.amountMinor,
-        currency: request.currency,
-        payerPhone: request.payerPhone,
-        orderNumber: request.orderNumber,
-        description: request.description,
+      data: {
+        status: result.status,
+        providerReference: result.providerReference,
+        clientCheckoutId: result.clientToken,
+        expiresAt: result.expiresAt,
+        failureCode: result.failureReason ? 'PROVIDER_REJECTED' : null,
+        failureReason: result.failureReason,
+        rawRequest: {
+          externalId: request.externalId,
+          amountMinor: request.amountMinor,
+          currency: request.currency,
+          payerPhone: request.payerPhone,
+          orderNumber: request.orderNumber,
+          description: request.description,
+        },
+        rawResponse: (result.raw ?? {}) as object,
+        completedAt: result.status === 'SUCCEEDED' ? new Date() : null,
       },
-      rawResponse: (result.raw ?? {}) as object,
-      completedAt: result.status === 'SUCCEEDED' ? new Date() : null,
-    },
-  });
+    });
+    return { result, updated };
+  }, 45_000);
 
-  if (result.status === 'SUCCEEDED') await settlePaymentSuccess(updated.id);
+  if (!outcome.result) {
+    return { payment: outcome.updated, instruction: 'We sent the payment request. Check your phone, then refresh this page.', redirectUrl: null };
+  }
+  if (outcome.result.status === 'SUCCEEDED') await settlePaymentSuccess(outcome.updated.id);
 
-  return { payment: updated, instruction: instructionFor(result, payment.provider), redirectUrl: result.redirectUrl };
+  return { payment: outcome.updated, instruction: instructionFor(outcome.result, payment.provider), redirectUrl: outcome.result.redirectUrl };
 }
 
 /** Order-level effects of a payment that actually landed. */
@@ -354,6 +382,8 @@ export async function retryPayment(paymentId: string, params: { payerPhone?: str
     throw unprocessable('This payment is still live — check its status instead of retrying');
   }
   if (payment.retryCount >= 3) throw unprocessable('Too many failed attempts. Contact support with your order number.');
+  if (!payment.orderId) throw notFound('That payment has no order');
+  await withPayableShop(payment.orderId, async () => undefined);
 
   const fresh = await createPayment({
     orderId: payment.orderId ?? '',

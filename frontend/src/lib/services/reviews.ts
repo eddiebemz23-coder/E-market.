@@ -1,6 +1,7 @@
 import 'server-only';
 import { Prisma, prisma, type ReviewStatus } from '../prisma';
 import { conflict, forbidden, notFound, unprocessable } from '../http';
+import { notifyAccountChange } from '../email';
 import type { reviewQuerySchema, reviewSchema } from '../validation/catalog';
 import type { z } from 'zod';
 
@@ -15,6 +16,16 @@ import type { z } from 'zod';
  */
 
 export type ReviewInput = z.infer<typeof reviewSchema>;
+
+const NEGATIVE_SHOP_REVIEW_BAN_THRESHOLD = 10;
+
+type ShopBanNotice = {
+  bannedNow: boolean;
+  shopId: string;
+  shopName: string;
+  ownerId: string;
+  ownerEmail: string | null;
+};
 
 const reviewSelect = {
   id: true,
@@ -101,15 +112,24 @@ async function verifiedPurchaseEvidence(
 export async function createReview(userId: string, input: ReviewInput) {
   const productId = input.targetType === 'PRODUCT' ? input.productId : undefined;
   const shopId = input.targetType === 'SHOP' ? input.shopId : undefined;
+  let reviewedShopId = shopId ?? null;
 
   if (productId) {
     const product = await prisma.product.findUnique({
       where: { id: productId },
-      select: { id: true, shopId: true, status: true, deletedAt: true, shop: { select: { ownerId: true } } },
+      select: {
+        id: true,
+        shopId: true,
+        status: true,
+        deletedAt: true,
+        shop: { select: { ownerId: true, status: true } },
+      },
     });
     if (!product || product.deletedAt) throw notFound('That item is no longer listed');
+    if (product.shop.status === 'BANNED') throw forbidden('That shop is permanently banned');
     // The trader writing their own five stars is the abuse this table exists to prevent.
     if (product.shop.ownerId === userId) throw unprocessable('You cannot review your own listing');
+    reviewedShopId = product.shopId;
 
     const already = await prisma.review.findFirst({
       where: { userId, productId, targetType: 'PRODUCT', status: { not: 'REMOVED' } },
@@ -124,6 +144,7 @@ export async function createReview(userId: string, input: ReviewInput) {
   if (shopId) {
     const shop = await prisma.shop.findUnique({ where: { id: shopId }, select: { id: true, status: true, ownerId: true } });
     if (!shop) throw notFound('That shop is not open');
+    if (shop.status === 'BANNED') throw forbidden('That shop is permanently banned');
     if (shop.ownerId === userId) throw unprocessable('You cannot review your own shop');
 
     const already = await prisma.review.findFirst({
@@ -135,31 +156,52 @@ export async function createReview(userId: string, input: ReviewInput) {
 
   const purchase = await verifiedPurchaseEvidence(userId, { productId, shopId, orderId: input.orderId });
 
-  const review = await prisma.$transaction(async (tx) => {
-    const created = await tx.review.create({
-      data: {
-        userId,
-        targetType: input.targetType,
-        productId: productId ?? null,
-        shopId: shopId ?? null,
-        orderId: purchase?.id ?? null,
-        rating: input.rating,
-        title: input.title ?? null,
-        body: input.body,
-        images: input.images,
-        // Anything else is a client claiming a badge it has not earned.
-        isVerifiedPurchase: purchase !== null,
-        status: 'PUBLISHED',
-      },
-      select: reviewSelect,
+  let banNotice: ShopBanNotice | null = null;
+  const review = await prisma
+    .$transaction(async (tx) => {
+      if (reviewedShopId) {
+        const [currentShop] = await tx.$queryRaw<Array<{ status: string }>>(Prisma.sql`
+          SELECT "status" FROM "shops" WHERE "id" = ${reviewedShopId} FOR UPDATE
+        `);
+        if (!currentShop) throw notFound('That shop is not open');
+        if (currentShop.status === 'BANNED') throw forbidden('That shop is permanently banned');
+      }
+
+      const created = await tx.review.create({
+        data: {
+          userId,
+          targetType: input.targetType,
+          productId: productId ?? null,
+          shopId: shopId ?? null,
+          orderId: purchase?.id ?? null,
+          rating: input.rating,
+          title: input.title ?? null,
+          body: input.body,
+          images: input.images,
+          // Anything else is a client claiming a badge it has not earned.
+          isVerifiedPurchase: purchase !== null,
+          status: 'PUBLISHED',
+        },
+        select: reviewSelect,
+      });
+
+      if (productId) await recalculateProductRating(tx, productId);
+      if (shopId) banNotice = await recalculateShopRating(tx, shopId);
+
+      return created;
+    })
+    .catch((error: unknown) => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw conflict(
+          productId
+            ? 'You have already reviewed this item — edit your review instead'
+            : 'You already rated this shop',
+        );
+      }
+      throw error;
     });
 
-    if (productId) await recalculateProductRating(tx, productId);
-    if (shopId) await recalculateShopRating(tx, shopId);
-
-    return created;
-  });
-
+  await notifyShopBan(banNotice);
   return toReviewView(review);
 }
 
@@ -180,19 +222,95 @@ export async function recalculateProductRating(tx: Prisma.TransactionClient, pro
   });
 }
 
-export async function recalculateShopRating(tx: Prisma.TransactionClient, shopId: string) {
-  const stats = await tx.review.aggregate({
-    where: { shopId, targetType: 'SHOP', status: 'PUBLISHED' },
-    _avg: { rating: true },
-    _count: { _all: true },
-  });
+export async function recalculateShopRating(tx: Prisma.TransactionClient, shopId: string): Promise<ShopBanNotice> {
+  // Serialise recalculation per shop so two concurrent negative reviews cannot both read nine
+  // and leave the stored threshold at nine after committing.
+  const [shop] = await tx.$queryRaw<Array<{
+    id: string;
+    name: string;
+    ownerId: string;
+    status: string;
+    negativeReviewCount: number;
+    ownerEmail: string | null;
+  }>>(Prisma.sql`
+    SELECT s."id", s."name", s."ownerId", s."status", s."negativeReviewCount", u."email" AS "ownerEmail"
+    FROM "shops" s
+    JOIN "users" u ON u."id" = s."ownerId"
+    WHERE s."id" = ${shopId}
+    FOR UPDATE OF s
+  `);
+  if (!shop) throw notFound('Shop not found');
+
+  const [stats, negativeReviewCount] = await Promise.all([
+    tx.review.aggregate({
+      where: { shopId, targetType: 'SHOP', status: 'PUBLISHED' },
+      _avg: { rating: true },
+      _count: { _all: true },
+    }),
+    tx.review.count({
+      where: { shopId, targetType: 'SHOP', status: 'PUBLISHED', rating: { lte: 2 } },
+    }),
+  ]);
+
+  const bannedNow = negativeReviewCount >= NEGATIVE_SHOP_REVIEW_BAN_THRESHOLD && shop.status !== 'BANNED';
+  const bannedAt = bannedNow ? new Date() : null;
+  const banReason = bannedNow
+    ? `Automatically permanently banned after ${negativeReviewCount} published negative shop reviews`
+    : undefined;
 
   await tx.shop.update({
     where: { id: shopId },
     data: {
       ratingAvg: stats._count._all === 0 ? null : new Prisma.Decimal(stats._avg.rating ?? 0).toDecimalPlaces(2),
       ratingCount: stats._count._all,
+      negativeReviewCount,
+      ...(bannedNow ? { status: 'BANNED', bannedAt, banReason, vacationMode: false } : {}),
     },
+  });
+
+  if (bannedNow) {
+    await tx.auditLog.create({
+      data: {
+        actorId: null,
+        action: 'SHOP_BAN',
+        entity: 'SHOP',
+        entityId: shopId,
+        reason: banReason,
+        before: { status: shop.status, negativeReviewCount: shop.negativeReviewCount },
+        after: { status: 'BANNED', negativeReviewCount },
+      },
+    });
+    await tx.notification.create({
+      data: {
+        userId: shop.ownerId,
+        channel: 'IN_APP',
+        status: 'SENT',
+        template: 'shop_banned',
+        title: 'Your shop is permanently banned',
+        body: banReason,
+        data: { shopId, negativeReviewCount },
+        sentAt: new Date(),
+      },
+    });
+  }
+
+  return {
+    bannedNow,
+    shopId,
+    shopName: shop.name,
+    ownerId: shop.ownerId,
+    ownerEmail: shop.ownerEmail,
+  };
+}
+
+async function notifyShopBan(notice: ShopBanNotice | null) {
+  if (!notice?.bannedNow) return;
+  await notifyAccountChange({
+    userId: notice.ownerId,
+    recipients: [notice.ownerEmail],
+    template: 'shop_banned',
+    subject: `Bemz: ${notice.shopName} is permanently banned`,
+    message: `Your shop received ${NEGATIVE_SHOP_REVIEW_BAN_THRESHOLD} published negative reviews and is permanently banned. Existing orders and records are kept, but the shop cannot be reopened.`,
   });
 }
 
@@ -384,6 +502,7 @@ export async function editReview(userId: string, reviewId: string, patch: { rati
   if (review.userId !== userId) throw forbidden('Only the author can edit this review');
   if (review.status === 'REMOVED') throw conflict('Support removed this review — contact us to restore it');
 
+  let banNotice: ShopBanNotice | null = null;
   const updated = await prisma.$transaction(async (tx) => {
     const row = await tx.review.update({
       where: { id: reviewId },
@@ -391,10 +510,11 @@ export async function editReview(userId: string, reviewId: string, patch: { rati
       select: reviewSelect,
     });
     if (row.productId) await recalculateProductRating(tx, row.productId);
-    if (row.shopId && row.targetType === 'SHOP') await recalculateShopRating(tx, row.shopId);
+    if (row.shopId && row.targetType === 'SHOP') banNotice = await recalculateShopRating(tx, row.shopId);
     return row;
   });
 
+  await notifyShopBan(banNotice);
   return toReviewView(updated);
 }
 
@@ -480,13 +600,14 @@ export async function moderateReview(
   const status: ReviewStatus =
     params.decision === 'PUBLISH' ? 'PUBLISHED' : params.decision === 'REMOVE' ? 'REMOVED' : 'PENDING';
 
+  let banNotice: ShopBanNotice | null = null;
   await prisma.$transaction(async (tx) => {
     await tx.review.update({
       where: { id: reviewId },
       data: { status, rejectionReason: status === 'REMOVED' ? params.reason ?? null : null },
     });
     if (review.productId) await recalculateProductRating(tx, review.productId);
-    if (review.shopId && review.targetType === 'SHOP') await recalculateShopRating(tx, review.shopId);
+    if (review.shopId && review.targetType === 'SHOP') banNotice = await recalculateShopRating(tx, review.shopId);
 
     await tx.auditLog.create({
       data: {
@@ -515,6 +636,7 @@ export async function moderateReview(
     });
   });
 
+  await notifyShopBan(banNotice);
   return { id: reviewId, status };
 }
 

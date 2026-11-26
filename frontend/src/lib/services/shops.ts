@@ -409,10 +409,24 @@ export async function closeShop(shop: Shop) {
   const unsettled = await prisma.payout.count({ where: { shopId: shop.id, status: { in: ['REQUESTED', 'APPROVED'] } } });
   if (unsettled > 0) throw conflict('A payout is still in flight — support has to settle it first');
 
-  await prisma.$transaction([
-    prisma.product.updateMany({ where: { shopId: shop.id, deletedAt: null }, data: { status: 'ARCHIVED' } }),
-    prisma.shop.update({ where: { id: shop.id }, data: { status: 'CLOSED', vacationMode: false } }),
-  ]);
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.shop.update({
+        where: { id: shop.id, status: { not: 'BANNED' } },
+        data: { status: 'CLOSED', vacationMode: false },
+        select: { id: true },
+      });
+      await tx.product.updateMany({
+        where: { shopId: shop.id, deletedAt: null },
+        data: { status: 'ARCHIVED' },
+      });
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+      throw conflict('A permanently banned shop cannot be closed or reopened');
+    }
+    throw error;
+  }
 
   await notifyAccountChange({
     userId: shop.ownerId,
@@ -544,6 +558,9 @@ export async function kycCase(shopId: string) {
       name: true,
       slug: true,
       status: true,
+      negativeReviewCount: true,
+      bannedAt: true,
+      banReason: true,
       isVerified: true,
       kycStatus: true,
       kycBusinessName: true,
@@ -607,6 +624,7 @@ export async function decideKyc(params: {
     select: { id: true, kycStatus: true, status: true, ownerId: true, name: true },
   });
   if (!shop) throw notFound('Shop not found');
+  if (shop.status === 'BANNED') throw conflict('A permanently banned shop cannot be changed');
 
   const documents = await prisma.kycDocument.findMany({
     where: { id: { in: params.documentIds }, shopId: params.shopId },
@@ -627,13 +645,21 @@ export async function decideKyc(params: {
     const anyRejected = remaining.some((document) => document.status === 'REJECTED');
     const allApproved = remaining.length > 0 && remaining.every((document) => document.status === 'APPROVED');
 
-    await tx.shop.update({
-      where: { id: params.shopId },
-      data: {
-        kycStatus: anyRejected ? 'REJECTED' : allApproved ? 'APPROVED' : 'UNDER_REVIEW',
-        ...(allApproved && shop.status === 'PENDING' ? { status: 'ACTIVE', kycApprovedAt: new Date() } : {}),
-      },
-    });
+    try {
+      await tx.shop.update({
+        where: { id: params.shopId, status: { not: 'BANNED' } },
+        data: {
+          kycStatus: anyRejected ? 'REJECTED' : allApproved ? 'APPROVED' : 'UNDER_REVIEW',
+          ...(allApproved && shop.status === 'PENDING' ? { status: 'ACTIVE', kycApprovedAt: new Date() } : {}),
+        },
+        select: { id: true },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw conflict('A permanently banned shop cannot be changed');
+      }
+      throw error;
+    }
 
     await tx.auditLog.create({
       data: {

@@ -16,6 +16,7 @@
     "db:migrate": "prisma migrate dev",
     "db:deploy": "prisma migrate deploy",
     "db:seed": "prisma db seed",
+    "db:seed:testing-goods": "tsx prisma/seed-testing-goods.ts",
     "db:drop-demo": "tsx prisma/drop-demo.ts",
     "db:search": "psql \"$DATABASE_URL\" -f prisma/sql/search_vector.sql",
     "db:studio": "prisma studio",

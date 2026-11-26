@@ -1,8 +1,8 @@
-import { withRoute, jsonBody, readJson, privateCache, unprocessable } from '@/lib/http';
+import { withRoute, jsonBody, readJson, privateCache, conflict, unprocessable } from '@/lib/http';
 import { requireUser } from '@/lib/auth/guards';
 import { loadMe, updateProfile } from '@/lib/services/accounts';
 import { updateProfileSchema } from '@/lib/validation/auth';
-import { prisma } from '@/lib/prisma';
+import { Prisma, prisma } from '@/lib/prisma';
 import { notifyAccountChange } from '@/lib/email';
 
 /**
@@ -60,21 +60,29 @@ export const DELETE = withRoute(async (request: Request) => {
   });
   if (liveShop) throw unprocessable(`Close "${liveShop.name}" first — its open listings and payouts must settle`);
 
-  await prisma.user.update({
-    where: { id: user.id },
-    data: {
-      status: 'DELETED',
-      deletedAt: new Date(),
-      name: null,
-      email: null,
-      phone: `deleted:${user.id}`,
-      passwordHash: null,
-      avatarUrl: null,
-      avatarPublicId: null,
-      marketingOptIn: false,
-      whatsappOptIn: false,
-    },
-  });
+  try {
+    await prisma.user.update({
+      where: { id: user.id, status: { not: 'BANNED' } },
+      data: {
+        status: 'DELETED',
+        deletedAt: new Date(),
+        name: null,
+        email: null,
+        phone: `deleted:${user.id}`,
+        passwordHash: null,
+        avatarUrl: null,
+        avatarPublicId: null,
+        marketingOptIn: false,
+        whatsappOptIn: false,
+      },
+      select: { id: true },
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+      throw conflict('A permanently banned account cannot be changed');
+    }
+    throw error;
+  }
 
   await notifyAccountChange({
     userId: user.id,

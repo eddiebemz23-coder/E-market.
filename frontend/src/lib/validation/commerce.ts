@@ -122,10 +122,10 @@ export const adminModerationSchema = z.object({
 });
 
 export const adminShopStatusSchema = z.object({
-  status: z.enum(['ACTIVE', 'SUSPENDED', 'CLOSED']),
+  status: z.enum(['ACTIVE', 'SUSPENDED', 'CLOSED', 'BANNED']).optional(),
   reason: optionalText(400),
   verified: z.boolean().optional(),
-});
+}).refine((value) => value.status !== undefined || value.verified !== undefined, 'Send a shop status or verification change');
 
 export const adminUserStatusSchema = z.object({
   status: z.enum(['ACTIVE', 'SUSPENDED', 'BANNED']),
@@ -135,7 +135,7 @@ export const adminUserStatusSchema = z.object({
 export const adminUsersQuerySchema = pagination.extend({
   q: optionalText(120),
   status: z.enum(['ACTIVE', 'PENDING_VERIFICATION', 'SUSPENDED', 'BANNED']).optional(),
-  role: z.enum(['BUYER', 'SELLER', 'ADMIN']).optional(),
+  role: z.enum(['BUYER', 'SELLER', 'ADMIN', 'SUPER_ADMIN']).optional(),
   unverified: z
     .enum(['true', 'false'])
     .optional()

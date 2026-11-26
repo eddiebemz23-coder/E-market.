@@ -289,7 +289,7 @@ export async function requestPayout(shop: Shop, input: PayoutRequestInput) {
   });
 
   // Finance sees the queue by notification rather than by polling the table.
-  const admins = await prisma.user.findMany({ where: { role: 'ADMIN', status: 'ACTIVE' }, select: { id: true }, take: 10 });
+  const admins = await prisma.user.findMany({ where: { role: { in: ['ADMIN', 'SUPER_ADMIN'] }, status: 'ACTIVE' }, select: { id: true }, take: 10 });
   if (admins.length > 0) {
     await prisma.notification.createMany({
       data: admins.map((admin) => ({

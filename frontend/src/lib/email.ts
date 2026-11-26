@@ -107,7 +107,7 @@ export async function notifyAccountChange(input: {
 async function resolveUserId(email: string): Promise<string> {
   const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
   if (user) return user.id;
-  const ops = await prisma.user.findFirst({ where: { role: 'ADMIN' }, select: { id: true } });
+  const ops = await prisma.user.findFirst({ where: { role: { in: ['ADMIN', 'SUPER_ADMIN'] } }, select: { id: true } });
   if (ops) return ops.id;
   throw new Error('No admin account exists to attribute an orphan notification to');
 }
@@ -118,5 +118,13 @@ export function otpEmail(code: string, ttlSeconds: number): { subject: string; m
   return {
     subject: `Bemz: your verification code is ${code}`,
     message: `Your Bemz verification code is ${code}. It expires in ${minutes} minutes.\n\nThe same code was also sent by SMS. Never share this code with anyone — Bemz staff will never ask for it.\n\nIf you did not request this code, you can ignore this email.`,
+  };
+}
+
+export function twoFactorEmail(code: string, ttlSeconds: number): { subject: string; message: string } {
+  const minutes = Math.round(ttlSeconds / 60);
+  return {
+    subject: `Bemz: your second-factor code is ${code}`,
+    message: `Your Bemz second-factor code is ${code}. It expires in ${minutes} minutes.\n\nEnter it after your password or phone code to finish signing in. Never share this code with anyone — Bemz staff will never ask for it.\n\nIf you did not try to sign in, contact Bemz support immediately.`,
   };
 }

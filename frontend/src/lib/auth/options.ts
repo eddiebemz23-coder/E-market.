@@ -1,22 +1,15 @@
 import 'server-only';
 import type { NextAuthOptions, User as NextAuthUser } from 'next-auth';
 import CredentialsProvider from 'next-auth/providers/credentials';
-import { prisma, type UserRole } from '../prisma';
-import { verifyPassword } from './password';
-import { verifyOtp } from '../otp';
+import type { UserRole } from '../prisma';
 import { env } from '../env';
-import { normalisePhone } from '../phone';
-import { notifyAccountChange } from '../email';
+import { isBannedHash } from './device-identity';
+import { consumeTwoFactorChallenge } from '../services/two-factor';
 
 /**
- * Two sign-in paths, matching how the market actually behaves:
- *   1. phone + SMS OTP  — the default for buyers and for most Kampala/Nairobi sellers
- *   2. identifier + password — used by admin staff and by shops that want a password
- *
- * Sessions are JWTs, not database sessions, because the Next.js deployment is stateless
- * and an attacker who dumps `sessions` should not gain a valid login cookie anyway.
- * The role is re-read from the database on every guarded request (see guards.ts) so a
- * suspended seller loses access immediately rather than at token expiry.
+ * Both sign-in paths prove a primary credential first, then spend an emailed second-factor
+ * challenge before NextAuth mints a JWT. The challenge is bound to the browser device so a
+ * copied code cannot complete a sign-in from another device.
  */
 
 export type BemzSessionUser = {
@@ -25,27 +18,51 @@ export type BemzSessionUser = {
   name: string | null;
   phone: string | null;
   email: string | null;
+  deviceHash?: string;
+  fingerprintHash?: string | null;
 };
 
-const MAX_FAILED_LOGINS = 8;
-const LOCK_MINUTES = 15;
+type ChallengeCredentials = {
+  challengeId?: string;
+  code?: string;
+  deviceId?: string;
+  deviceFingerprint?: string;
+};
 
-/**
- * A suspension is a hold placed by operations, so it has to cut off access everywhere: at the
- * sign-in rail, and for sessions that are already live. Only `ACTIVE` and
- * `PENDING_VERIFICATION` (a number that has not confirmed its first OTP yet) may proceed.
- */
 export function isAccessRevoked(status: string): boolean {
-  return status === 'SUSPENDED' || status === 'BANNED' || status === 'DELETED';
+  return status === 'PENDING_VERIFICATION' || status === 'SUSPENDED' || status === 'BANNED' || status === 'DELETED';
 }
 
-async function loadActiveUser(where: { id: string } | { email: string } | { phone: string }) {
-  const user = await prisma.user.findUnique({ where });
-  if (!user) return null;
-  if (isAccessRevoked(user.status)) return null;
-  if (user.lockedUntil && user.lockedUntil > new Date()) return null;
-  return user;
+async function authorizeChallenge(provider: 'phone-otp' | 'password', credentials: ChallengeCredentials | undefined) {
+  if (!credentials) return null;
+  const challengeId = credentials.challengeId?.trim();
+  const code = credentials.code?.trim();
+  const deviceId = credentials.deviceId?.trim();
+  if (!challengeId || !code || !deviceId) return null;
+
+  const verified = await consumeTwoFactorChallenge({
+    provider,
+    challengeId,
+    code,
+    device: { deviceId, deviceFingerprint: credentials.deviceFingerprint?.trim() || undefined },
+  });
+  return {
+    id: verified.id,
+    role: verified.role,
+    name: verified.name,
+    phone: verified.phone,
+    email: verified.email,
+    deviceHash: verified.deviceHash,
+    fingerprintHash: verified.fingerprintHash,
+  } satisfies NextAuthUser & BemzSessionUser;
 }
+
+const challengeFields = {
+  challengeId: { label: 'Second-factor challenge', type: 'text' },
+  code: { label: 'Second-factor code', type: 'text' },
+  deviceId: { label: 'Device', type: 'text' },
+  deviceFingerprint: { label: 'Device fingerprint', type: 'text' },
+};
 
 export const authOptions: NextAuthOptions = {
   secret: env().NEXTAUTH_SECRET,
@@ -59,110 +76,38 @@ export const authOptions: NextAuthOptions = {
     CredentialsProvider({
       id: 'phone-otp',
       name: 'Phone code',
-      credentials: {
-        phone: { label: 'Phone', type: 'text' },
-        code: { label: 'Code', type: 'text' },
-      },
-      async authorize(credentials) {
-        const phone = credentials?.phone ?? '';
-        const code = credentials?.code ?? '';
-        if (!phone || !code) return null;
-
-        const verified = await verifyOtp({ phone, purpose: 'LOGIN', code });
-        const user = await loadActiveUser({ id: verified.userId });
-        if (!user) return null;
-
-        return {
-          id: user.id,
-          role: user.role,
-          name: user.name,
-          phone: user.phone,
-          email: user.email,
-        } satisfies NextAuthUser;
-      },
+      credentials: challengeFields,
+      authorize: (credentials) => authorizeChallenge('phone-otp', credentials),
     }),
     CredentialsProvider({
       id: 'password',
       name: 'Password',
-      credentials: {
-        identifier: { label: 'Phone or email', type: 'text' },
-        password: { label: 'Password', type: 'password' },
-      },
-      async authorize(credentials) {
-        const identifier = (credentials?.identifier ?? '').trim();
-        const password = credentials?.password ?? '';
-        if (!identifier || !password) return null;
-
-        // A buyer may have registered with `077...` or `+25677...`; normalise before lookup.
-        const asPhone = (() => {
-          try {
-            return normalisePhone(identifier).e164;
-          } catch {
-            return undefined;
-          }
-        })();
-
-        const found = asPhone
-          ? await prisma.user.findUnique({ where: { phone: asPhone } })
-          : await prisma.user.findUnique({ where: { email: identifier.toLowerCase() } });
-
-        if (!found) return null;
-
-        const ok = await verifyPassword(password, found.passwordHash);
-        if (!ok) {
-          const failedLoginCount = (found.failedLoginCount ?? 0) + 1;
-          await prisma.user.update({
-            where: { id: found.id },
-            data: {
-              failedLoginCount,
-              lockedUntil:
-                failedLoginCount >= MAX_FAILED_LOGINS
-                  ? new Date(Date.now() + LOCK_MINUTES * 60_000)
-                  : found.lockedUntil,
-            },
-          });
-          if (failedLoginCount >= MAX_FAILED_LOGINS && (!found.lockedUntil || found.lockedUntil <= new Date())) {
-            await notifyAccountChange({
-              userId: found.id,
-              recipients: [found.email],
-              template: 'account_locked',
-              subject: 'Bemz: your account was temporarily locked',
-              message: `Sign-in was temporarily locked after repeated unsuccessful password attempts. Wait ${LOCK_MINUTES} minutes before trying again.`,
-            });
-          }
-          return null;
-        }
-
-        if (isAccessRevoked(found.status)) return null;
-        if (found.lockedUntil && found.lockedUntil > new Date()) return null;
-
-        await prisma.user.update({
-          where: { id: found.id },
-          data: { failedLoginCount: 0, lockedUntil: null, lastLoginAt: new Date() },
-        });
-
-        return {
-          id: found.id,
-          role: found.role,
-          name: found.name,
-          phone: found.phone,
-          email: found.email,
-        } satisfies NextAuthUser;
-      },
+      credentials: challengeFields,
+      authorize: (credentials) => authorizeChallenge('password', credentials),
     }),
   ],
   callbacks: {
     async jwt({ token, user }) {
       if (user) {
-        token.uid = user.id;
-        token.role = (user as NextAuthUser & { role: UserRole }).role;
+        const signedIn = user as NextAuthUser & BemzSessionUser;
+        token.uid = signedIn.id;
+        token.role = signedIn.role;
+        token.deviceHash = signedIn.deviceHash;
+        token.fingerprintHash = signedIn.fingerprintHash;
       }
       return token;
     },
     async session({ session, token }) {
+      const deviceHash = typeof token.deviceHash === 'string' ? token.deviceHash : null;
+      const fingerprintHash = typeof token.fingerprintHash === 'string' ? token.fingerprintHash : null;
+      if (deviceHash && (await isBannedHash('DEVICE', deviceHash))) {
+        return { ...session, expires: new Date(0).toISOString() };
+      }
       if (token.uid) {
         session.user.id = String(token.uid);
-        (session.user as NextAuthUser & { role?: UserRole }).role = token.role as UserRole;
+        (session.user as BemzSessionUser).role = token.role as UserRole;
+        (session.user as BemzSessionUser).deviceHash = deviceHash ?? undefined;
+        (session.user as BemzSessionUser).fingerprintHash = fingerprintHash;
       }
       return session;
     },

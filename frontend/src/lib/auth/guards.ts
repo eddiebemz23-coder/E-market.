@@ -5,6 +5,7 @@ import { authOptions, isAccessRevoked } from './options';
 import { prisma, type CurrencyCode, type Shop, type UserRole } from '../prisma';
 import { forbidden, unauthorized } from '../http';
 import { env } from '../env';
+import { isBannedHash } from './device-identity';
 
 /**
  * Route-level authorisation.
@@ -26,6 +27,10 @@ export type AuthenticatedUser = {
 export async function getSessionUser(): Promise<AuthenticatedUser | null> {
   const session = await getServerSession(authOptions);
   if (!session?.user?.id) return null;
+  const sessionDeviceHash = (session.user as { deviceHash?: string }).deviceHash;
+  if (sessionDeviceHash && (await isBannedHash('DEVICE', sessionDeviceHash))) {
+    return null;
+  }
 
   const user = await prisma.user.findUnique({
     where: { id: session.user.id },
@@ -67,7 +72,9 @@ export async function requireRole(...roles: UserRole[]): Promise<AuthenticatedUs
   return user;
 }
 
-export const requireAdmin = () => requireRole('ADMIN');
+export const isAdminRole = (role: UserRole) => role === 'ADMIN' || role === 'SUPER_ADMIN';
+
+export const requireAdmin = () => requireRole('ADMIN', 'SUPER_ADMIN');
 
 /**
  * A seller may act on their own shop; an admin may act on any shop. Returns the shop so
@@ -78,8 +85,9 @@ export async function requireShopAccess(shopId: string): Promise<{ user: Authent
   const shop = await prisma.shop.findUnique({ where: { id: shopId } });
   if (!shop) throw forbidden('Shop not found');
 
-  if (user.role === 'ADMIN') return { user, shop };
+  if (isAdminRole(user.role)) return { user, shop };
   if (shop.ownerId !== user.id) throw forbidden('That shop belongs to another seller');
+  if (shop.status === 'BANNED') throw forbidden('This shop is permanently banned');
   if (shop.status === 'CLOSED') throw forbidden('This shop is closed');
 
   return { user, shop };
@@ -91,8 +99,9 @@ export async function requireShopAccessBySlug(slug: string) {
   const shop = await prisma.shop.findUnique({ where: { slug } });
   if (!shop) throw forbidden('Shop not found');
 
-  if (user.role === 'ADMIN') return { user, shop };
+  if (isAdminRole(user.role)) return { user, shop };
   if (shop.ownerId !== user.id) throw forbidden('That shop belongs to another seller');
+  if (shop.status === 'BANNED') throw forbidden('This shop is permanently banned');
 
   return { user, shop };
 }
@@ -109,6 +118,7 @@ export async function requireSellerShop(): Promise<{ user: AuthenticatedUser; sh
   const user = await requireUser();
   const shop = await prisma.shop.findFirst({ where: { ownerId: user.id, deletedAt: null } });
   if (!shop) throw forbidden('Open a shop before using the seller tools');
+  if (shop.status === 'BANNED') throw forbidden('This shop is permanently banned');
   if (shop.status === 'CLOSED') throw forbidden('This shop is closed — contact support to reopen it');
 
   return { user, shop };
@@ -235,7 +245,7 @@ export async function requireOpsAccess(
   }
 
   const user = await getSessionUser();
-  if (user?.role === 'ADMIN') return { via: 'ADMIN', userId: user.id };
+  if (user && isAdminRole(user.role)) return { via: 'ADMIN', userId: user.id };
 
   throw unauthorized(
     bearer && !configured

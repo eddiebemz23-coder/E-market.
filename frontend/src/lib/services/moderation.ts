@@ -3,14 +3,15 @@ import { Prisma, prisma, type AuditEntity, type CurrencyCode, type OrderStatus }
 import { conflict, notFound, unprocessable } from '../http';
 import { notifyAccountChange } from '../email';
 import { env } from '../env';
+import { snapshotPermanentBan } from '../auth/device-identity';
 
 /**
  * What the platform team does to other people's listings, shops and accounts.
  *
- * Every write here lands in `AuditLog` with a named actor and a reason, because a ban lifted
- * without a trace is the thing a seller escalates to social media. A JWT cannot be pulled back
- * mid-flight, so a banned account is cut off by `guards.ts` re-reading the user row on the
- * next guarded request — which is why the ban also flips `status` rather than deleting rows.
+ * Every write here lands in `AuditLog` with a named actor and a reason. Permanent bans flip
+ * `status` rather than deleting rows, and account bans also snapshot every known email, phone
+ * and device hash into an immutable denylist. Existing sessions are rejected by the guards and
+ * by the device denylist check in the session callback.
  */
 
 /**
@@ -113,13 +114,17 @@ export async function moderateProduct(
  */
 export async function setShopStatusByAdmin(
   shopId: string,
-  params: { status: 'ACTIVE' | 'SUSPENDED' | 'CLOSED'; reason?: string; verified?: boolean; actorId: string },
+  params: { status?: 'ACTIVE' | 'SUSPENDED' | 'CLOSED' | 'BANNED'; reason?: string; verified?: boolean; actorId: string },
 ) {
   const shop = await prisma.shop.findUnique({
     where: { id: shopId },
     select: { id: true, name: true, slug: true, status: true, ownerId: true, isVerified: true, kycStatus: true, owner: { select: { email: true } } },
   });
   if (!shop) throw notFound('Shop not found');
+  if (shop.status === 'BANNED') throw conflict('A permanently banned shop cannot be changed');
+  if (params.status === 'BANNED' && !params.reason?.trim()) {
+    throw unprocessable('A permanent shop ban requires a reason');
+  }
 
   if (params.status === 'ACTIVE' && shop.kycStatus !== 'APPROVED') {
     throw unprocessable('Approve this seller’s ID documents before opening the shop');
@@ -134,21 +139,38 @@ export async function setShopStatusByAdmin(
   }
 
   const updated = await prisma.$transaction(async (tx) => {
-    const row = await tx.shop.update({
-      where: { id: shopId },
-      data: {
-        status: params.status,
-        // A suspended stall is not on holiday; clearing the flag stops a mixed signal.
-        ...(params.status === 'SUSPENDED' ? { vacationMode: false } : {}),
-        ...(params.verified !== undefined ? { isVerified: params.verified } : {}),
-      },
-      select: { id: true, name: true, slug: true, status: true, isVerified: true, vacationMode: true },
-    });
+    let row: Prisma.ShopGetPayload<{
+      select: { id: true; name: true; slug: true; status: true; isVerified: true; vacationMode: true };
+    }>;
+    try {
+      row = await tx.shop.update({
+        where: { id: shopId, status: { not: 'BANNED' } },
+        data: {
+          ...(params.status ? { status: params.status } : {}),
+          // A suspended or banned stall is not on holiday; clearing the flag stops a mixed signal.
+          ...(params.status === 'SUSPENDED' || params.status === 'BANNED' ? { vacationMode: false } : {}),
+          ...(params.status === 'BANNED' ? { bannedAt: new Date(), banReason: params.reason } : {}),
+          ...(params.verified !== undefined ? { isVerified: params.verified } : {}),
+        },
+        select: { id: true, name: true, slug: true, status: true, isVerified: true, vacationMode: true },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw conflict('A permanently banned shop cannot be changed');
+      }
+      throw error;
+    }
 
     await tx.auditLog.create({
       data: {
         actorId: params.actorId,
-        action: params.status === 'SUSPENDED' ? 'SHOP_SUSPEND' : 'SHOP_RESTORE',
+        action: params.status === 'BANNED'
+          ? 'SHOP_BAN'
+          : params.status === 'SUSPENDED'
+            ? 'SHOP_SUSPEND'
+            : params.status === 'CLOSED'
+              ? 'SHOP_RESTORE'
+              : 'SHOP_RESTORE',
         entity: 'SHOP',
         entityId: shopId,
         reason: params.reason,
@@ -162,13 +184,17 @@ export async function setShopStatusByAdmin(
         userId: shop.ownerId,
         channel: 'IN_APP',
         status: 'SENT',
-        template: `shop_${params.status.toLowerCase()}`,
+        template: params.status ? `shop_${params.status.toLowerCase()}` : 'shop_verified',
         title:
-          params.status === 'SUSPENDED'
-            ? 'Your shop is on hold'
-            : params.status === 'CLOSED'
-              ? 'Your shop is closed'
-              : 'Your shop is open again',
+          params.status === 'BANNED'
+            ? 'Your shop is permanently banned'
+            : params.status === 'SUSPENDED'
+              ? 'Your shop is on hold'
+              : params.status === 'CLOSED'
+                ? 'Your shop is closed'
+                : params.status === 'ACTIVE'
+                  ? 'Your shop is open again'
+                  : 'Your shop verification changed',
         body: params.reason ?? 'The platform team updated your shop status.',
         data: { shopId },
         sentAt: new Date(),
@@ -179,15 +205,19 @@ export async function setShopStatusByAdmin(
   });
 
   const shopSubject =
-    params.status === 'SUSPENDED'
-      ? `Bemz: ${shop.name} is on hold`
-      : params.status === 'CLOSED'
-        ? `Bemz: ${shop.name} is closed`
-        : `Bemz: ${shop.name} is open again`;
+    params.status === 'BANNED'
+      ? `Bemz: ${shop.name} is permanently banned`
+      : params.status === 'SUSPENDED'
+        ? `Bemz: ${shop.name} is on hold`
+        : params.status === 'CLOSED'
+          ? `Bemz: ${shop.name} is closed`
+          : params.status === 'ACTIVE'
+            ? `Bemz: ${shop.name} is open again`
+            : `Bemz: ${shop.name} verification changed`;
   await emailAccountChange(
     shop.owner.email,
     shop.ownerId,
-    `shop_${params.status.toLowerCase()}`,
+    params.status ? `shop_${params.status.toLowerCase()}` : 'shop_verified',
     shopSubject,
     `${shopSubject.replace('Bemz: ', '')}.\n\n${params.reason ?? 'The platform team updated your shop status.'}\n\nSign in to your seller dashboard for details.`,
   );
@@ -198,8 +228,9 @@ export async function setShopStatusByAdmin(
 /**
  * `PATCH /api/admin/users/[userId]`
  *
- * A ban is a status, never a delete: orders, payouts already sent and reviews must keep
- * pointing at a real person for the dispute trail.
+ * A ban is permanent and never a delete: orders, payouts already sent and reviews must keep
+ * pointing at a real person for the dispute trail. Its email, phone and device hashes can never
+ * sign in or register again.
  */
 export async function setUserStatus(
   userId: string,
@@ -210,20 +241,98 @@ export async function setUserStatus(
     select: { id: true, name: true, phone: true, email: true, status: true, role: true },
   });
   if (!user) throw notFound('Account not found');
-  // There is no role above ADMIN in this build, so an admin account cannot be restricted
-  // through the API at all — that has to happen in the database with two people watching.
-  if (user.role === 'ADMIN' && params.status !== 'ACTIVE') {
-    throw unprocessable('An admin account cannot be suspended through the API');
+  if (user.status === 'BANNED') throw conflict('A permanently banned account cannot be restored');
+  if ((user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') && params.status !== 'ACTIVE') {
+    throw unprocessable('A platform-team account cannot be suspended through the API');
+  }
+  if (params.status === 'BANNED' && !params.reason?.trim()) {
+    throw unprocessable('A permanent account ban requires a reason');
   }
 
   const openOrders = await prisma.order.count({ where: { buyerId: userId, status: { in: ['AWAITING_PAYMENT', 'AWAITING_CONFIRMATION', 'CONFIRMED', 'PACKED', 'OUT_FOR_DELIVERY'] } } });
 
   const updated = await prisma.$transaction(async (tx) => {
-    const row = await tx.user.update({
-      where: { id: userId },
-      data: { status: params.status },
-      select: { id: true, name: true, role: true, status: true },
-    });
+    let row: Prisma.UserGetPayload<{
+      select: {
+        id: true;
+        name: true;
+        role: true;
+        status: true;
+        bannedAt: true;
+        banReason: true;
+        email: true;
+        phone: true;
+      };
+    }>;
+    try {
+      row = await tx.user.update({
+        where: { id: userId, status: { not: 'BANNED' } },
+        data: {
+          status: params.status,
+          ...(params.status === 'BANNED'
+            ? { bannedAt: new Date(), banReason: params.reason }
+            : {}),
+        },
+        select: {
+          id: true,
+          name: true,
+          role: true,
+          status: true,
+          bannedAt: true,
+          banReason: true,
+          email: true,
+          phone: true,
+        },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw conflict('A permanently banned account cannot be restored');
+      }
+      throw error;
+    }
+    if ((row.role === 'ADMIN' || row.role === 'SUPER_ADMIN') && params.status !== 'ACTIVE') {
+      throw unprocessable('A platform-team account cannot be suspended through the API');
+    }
+    if (params.status === 'BANNED') {
+      await snapshotPermanentBan(tx, userId, { email: row.email, phone: row.phone }, params.reason);
+      const ownedShops = await tx.shop.findMany({
+        where: { ownerId: userId, status: { not: 'BANNED' } },
+        select: { id: true, name: true, status: true },
+      });
+      if (ownedShops.length > 0) {
+        const bannedAt = new Date();
+        const banReason = `Owner account permanently banned: ${params.reason}`;
+        await tx.shop.updateMany({
+          where: { ownerId: userId, status: { not: 'BANNED' } },
+          data: { status: 'BANNED', bannedAt, banReason, vacationMode: false },
+        });
+        for (const shop of ownedShops) {
+          await tx.auditLog.create({
+            data: {
+              actorId: params.actorId,
+              action: 'SHOP_BAN',
+              entity: 'SHOP',
+              entityId: shop.id,
+              reason: banReason,
+              before: { status: shop.status },
+              after: { status: 'BANNED' },
+            },
+          });
+          await tx.notification.create({
+            data: {
+              userId,
+              channel: 'IN_APP',
+              status: 'SENT',
+              template: 'shop_banned',
+              title: `${shop.name} is permanently banned`,
+              body: 'This shop closed because its owner account was permanently banned.',
+              data: { shopId: shop.id },
+              sentAt: bannedAt,
+            },
+          });
+        }
+      }
+    }
 
     await tx.auditLog.create({
       data: {
@@ -255,7 +364,7 @@ export async function setUserStatus(
           }
         : {
             subject: 'Bemz: your account has been banned',
-            body: `The platform team banned your account.\n\nReason: ${params.reason ?? 'Contact support for details.'}\n\nYour order history and reviews are kept for the dispute trail, but you can no longer sign in.`,
+            body: `The platform team permanently banned your account.\n\nReason: ${params.reason ?? 'Contact support for details.'}\n\nYour email, phone number and known devices cannot sign in or register again. Any shops you own are also permanently closed. Your order history and reviews are kept for the dispute trail.`,
           };
 
   await prisma.notification.create({
@@ -283,7 +392,7 @@ export async function setUserStatus(
 export async function listUsers(params: {
   q?: string;
   status?: 'ACTIVE' | 'PENDING_VERIFICATION' | 'SUSPENDED' | 'BANNED';
-  role?: 'BUYER' | 'SELLER' | 'ADMIN';
+  role?: 'BUYER' | 'SELLER' | 'ADMIN' | 'SUPER_ADMIN';
   unverifiedOnly?: boolean;
   page: number;
   perPage: number;
@@ -357,7 +466,7 @@ export async function verifyUserByAdmin(userId: string, params: { reason?: strin
     select: { id: true, name: true, phone: true, email: true, status: true, phoneVerified: true, emailVerified: true },
   });
   if (!user) throw notFound('Account not found');
-  if (user.status === 'SUSPENDED' || user.status === 'BANNED') {
+  if (user.status === 'SUSPENDED' || user.status === 'BANNED' || user.status === 'DELETED') {
     throw unprocessable('This account is restricted — restore access before verifying it');
   }
   if (user.phoneVerified && (!user.email || user.emailVerified)) {
@@ -366,15 +475,25 @@ export async function verifyUserByAdmin(userId: string, params: { reason?: strin
 
   const now = new Date();
   const updated = await prisma.$transaction(async (tx) => {
-    const row = await tx.user.update({
-      where: { id: userId },
-      data: {
-        phoneVerified: user.phoneVerified ?? now,
-        ...(user.email ? { emailVerified: user.emailVerified ?? now } : {}),
-        ...(user.status === 'PENDING_VERIFICATION' ? { status: 'ACTIVE' } : {}),
-      },
-      select: { id: true, name: true, status: true, phoneVerified: true, emailVerified: true },
-    });
+    let row: Prisma.UserGetPayload<{
+      select: { id: true; name: true; status: true; phoneVerified: true; emailVerified: true };
+    }>;
+    try {
+      row = await tx.user.update({
+        where: { id: userId, status: { notIn: ['SUSPENDED', 'BANNED', 'DELETED'] } },
+        data: {
+          phoneVerified: user.phoneVerified ?? now,
+          ...(user.email ? { emailVerified: user.emailVerified ?? now } : {}),
+          ...(user.status === 'PENDING_VERIFICATION' ? { status: 'ACTIVE' } : {}),
+        },
+        select: { id: true, name: true, status: true, phoneVerified: true, emailVerified: true },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw unprocessable('This account is restricted — restore access before verifying it');
+      }
+      throw error;
+    }
 
     await tx.auditLog.create({
       data: {
@@ -431,6 +550,8 @@ export async function adminUserCase(userId: string) {
       email: true,
       role: true,
       status: true,
+      bannedAt: true,
+      banReason: true,
       phoneVerified: true,
       emailVerified: true,
       country: true,
@@ -438,7 +559,7 @@ export async function adminUserCase(userId: string) {
       createdAt: true,
       lastLoginAt: true,
       shopsOwned: {
-        select: { id: true, name: true, slug: true, status: true, kycStatus: true, ratingAvg: true, totalSalesCount: true },
+        select: { id: true, name: true, slug: true, status: true, kycStatus: true, ratingAvg: true, ratingCount: true, negativeReviewCount: true, bannedAt: true, banReason: true, totalSalesCount: true },
       },
     },
   });
@@ -696,7 +817,7 @@ export async function auditTrail(params: { entity?: AuditEntity; entityId?: stri
 /** The named accounts an admin can act as — the picker on the audit page. */
 export async function adminStaff() {
   return prisma.user.findMany({
-    where: { role: 'ADMIN' },
+    where: { role: { in: ['ADMIN', 'SUPER_ADMIN'] } },
     select: { id: true, name: true, phone: true, status: true, lastLoginAt: true },
     orderBy: { name: 'asc' },
   });

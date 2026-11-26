@@ -20,7 +20,7 @@ let client: Stripe | null = null;
 function stripe(): Stripe {
   const config = env();
   if (!config.STRIPE_SECRET_KEY) throw serviceUnavailable('Card payments are not configured on this server');
-  if (!client) client = new Stripe(config.STRIPE_SECRET_KEY, { typescript: true, maxNetworkRetries: 2 });
+  if (!client) client = new Stripe(config.STRIPE_SECRET_KEY, { typescript: true, timeout: 15_000, maxNetworkRetries: 1 });
   return client;
 }
 

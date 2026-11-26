@@ -190,7 +190,7 @@ async function seedAccounts(countryIdByCode: Map<string, number>, districtByCode
 
   const admin = await prisma.user.upsert({
     where: { phone: '+256700000001' },
-    update: { role: UserRole.ADMIN, status: 'ACTIVE' },
+    update: { role: UserRole.SUPER_ADMIN, status: 'ACTIVE' },
     create: {
       name: 'Bemz Operations',
       email: 'ops@bemz.co.ug',
@@ -198,7 +198,7 @@ async function seedAccounts(countryIdByCode: Map<string, number>, districtByCode
       phone: '+256700000001',
       phoneVerified: new Date(),
       passwordHash: adminPassword,
-      role: UserRole.ADMIN,
+      role: UserRole.SUPER_ADMIN,
       countryId: countryIdByCode.get('UG'),
       preferredCurrency: 'UGX',
     },

@@ -16,6 +16,7 @@ export async function sellerPage(pathname: string): Promise<{ user: Authenticate
 
   const context = await getSellerShopContext(user);
   if (!context) redirect('/seller/open');
+  if (context.shop.status === 'BANNED') redirect('/seller/banned');
 
   return context;
 }

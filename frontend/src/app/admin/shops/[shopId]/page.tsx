@@ -66,7 +66,7 @@ export default async function AdminShopCasePage({ params }: Props) {
               <StatusPill status={shop.status} />
               <Badge tone={KYC_TONE[shop.kycStatus] ?? 'neutral'}>{humanise(shop.kycStatus)}</Badge>
               <span>
-                opened {formatDate(shop.createdAt)} · {shop._count.products} listing{shop._count.products === 1 ? '' : 's'}
+                opened {formatDate(shop.createdAt)} · {shop._count.products} listing{shop._count.products === 1 ? '' : 's'} · {shop.negativeReviewCount}/10 negative reviews
               </span>
             </p>
             <p className="mt-2 text-sm text-ink-600">
@@ -178,22 +178,33 @@ export default async function AdminShopCasePage({ params }: Props) {
             ? 'The ID is approved, so this stall can be opened.'
             : 'Approving the documents above is what opens a stall — status cannot be set to active before that.'}
         </p>
-        <AdminDecisionForm
-          endpoint={`/api/admin/shops/${shop.id}`}
-          method="PATCH"
-          field="status"
-          subject={shop.name}
-          choices={[
-            { value: 'ACTIVE', label: 'Open the stall', variant: 'primary', hint: 'Live in search and to buyers again.' },
-            { value: 'SUSPENDED', label: 'Suspend', needsReason: true, variant: 'secondary', hint: 'Hidden from discovery. Existing orders stay readable so nobody loses a parcel.' },
-            { value: 'CLOSED', label: 'Close for good', needsReason: true, variant: 'danger', hint: 'Refused while nothing is still in delivery — the server stops it if a rider is mid-route.' },
-          ]}
-        />
-        <VerifiedToggle shopId={shop.id} shopName={shop.name} verified={shop.isVerified} />
-        <p className="text-xs leading-relaxed text-ink-500">
-          Suspension is the tool for a shop that is breaking rules while it still has parcels to finish. Closing is final: it is refused
-          while any order is in flight, because a closed shop with a live parcel leaves the buyer holding a receipt and no seller.
-        </p>
+        {shop.status === 'BANNED' ? (
+          <div className="rounded-card bg-clay-50 p-4 text-sm text-clay-800">
+            <p className="font-semibold">This shop is permanently banned.</p>
+            {shop.banReason && <p className="mt-1">Reason: {shop.banReason}</p>}
+            {shop.bannedAt && <p className="mt-1 text-xs">Banned {formatDateTime(shop.bannedAt)}. It cannot be reopened or changed.</p>}
+          </div>
+        ) : (
+          <>
+            <AdminDecisionForm
+              endpoint={`/api/admin/shops/${shop.id}`}
+              method="PATCH"
+              field="status"
+              subject={shop.name}
+              choices={[
+                { value: 'ACTIVE', label: 'Open the stall', variant: 'primary', hint: 'Live in search and to buyers again.' },
+                { value: 'SUSPENDED', label: 'Suspend', needsReason: true, variant: 'secondary', hint: 'Hidden from discovery. Existing orders stay readable so nobody loses a parcel.' },
+                { value: 'BANNED', label: 'Ban permanently', needsReason: true, variant: 'danger', hint: 'Irreversible. The shop is removed from the site and cannot be reopened.' },
+                { value: 'CLOSED', label: 'Close for good', needsReason: true, variant: 'danger', hint: 'Refused while nothing is still in delivery — the server stops it if a rider is mid-route.' },
+              ]}
+            />
+            <VerifiedToggle shopId={shop.id} shopName={shop.name} verified={shop.isVerified} />
+            <p className="text-xs leading-relaxed text-ink-500">
+              A published shop review rated one or two stars counts toward the ten-review permanent-ban threshold. Suspension is for
+              parcels still in flight; a permanent ban cannot be reversed.
+            </p>
+          </>
+        )}
       </section>
     </div>
   );

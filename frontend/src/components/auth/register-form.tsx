@@ -4,8 +4,10 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { signIn } from 'next-auth/react';
 import Link from 'next/link';
+import { ArrowRight, Mail } from 'lucide-react';
 import { api, ApiFailure } from '@/lib/client/api';
 import { useCart } from '@/lib/client/cart-store';
+import { getDeviceIdentity } from '@/lib/client/device-identity';
 import { PhoneInput } from '@/components/auth/phone-input';
 import { Button } from '@/components/ui/button';
 import { CheckboxField, SwitchField, TextField } from '@/components/ui/field';
@@ -13,19 +15,31 @@ import { REGIONS, type RegionInfo } from '@/lib/client/regions';
 import type { AfricanCountryCode } from '@/lib/geo-africa';
 
 type Region = AfricanCountryCode;
+type DeviceIdentity = { deviceId: string; deviceFingerprint: string };
 
 interface RegisterResponse {
-  user: { id: string; name: string | null; phone: string; role: string };
+  user: { id: string; name: string | null; phone: string; email: string; role: string };
   shop: { id: string; name: string; slug: string } | null;
   hasPassword: boolean;
   cartMerged: boolean;
 }
 
-/**
- * Registration is one form for both doors: a buyer who wants a password and a trader who wants
- * a shop in the same request. The shop row lands as PENDING because the district, KYC and payout
- * details are filled in on the dashboard — see `createShopShell` in `src/lib/services/accounts.ts`.
- */
+interface OtpTicket {
+  e164: string;
+  expiresInSeconds: number;
+  cooldownSeconds: number;
+  devCode?: string;
+}
+
+interface TwoFactorTicket {
+  challengeId: string;
+  emailHint: string;
+  expiresInSeconds: number;
+  cooldownSeconds: number;
+  devCode?: string;
+  message: string;
+}
+
 export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { initialSeller?: boolean; callbackUrl?: string }) {
   const router = useRouter();
   const { mergeAfterSignIn, count } = useCart();
@@ -38,10 +52,12 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
   const [asSeller, setAsSeller] = useState(initialSeller);
   const [shopName, setShopName] = useState('');
   const [acceptTerms, setAcceptTerms] = useState(false);
+  const [device, setDevice] = useState<DeviceIdentity | null>(null);
 
   const [issues, setIssues] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [signedUpPhone, setSignedUpPhone] = useState<string | null>(null);
+  const [registeredEmail, setRegisteredEmail] = useState('');
   const [shopCreated, setShopCreated] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -49,6 +65,13 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
   const [otpError, setOtpError] = useState<string | null>(null);
   const [otpBusy, setOtpBusy] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(0);
+  const [developmentCode, setDevelopmentCode] = useState<string | undefined>();
+  const [challenge, setChallenge] = useState<TwoFactorTicket | null>(null);
+  const [secondFactorCode, setSecondFactorCode] = useState('');
+
+  useEffect(() => {
+    void getDeviceIdentity().then(setDevice).catch(() => setFormError('This browser could not create a secure device identity.'));
+  }, []);
 
   useEffect(() => {
     if (secondsLeft <= 0) return;
@@ -56,9 +79,13 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
     return () => clearTimeout(timer);
   }, [secondsLeft]);
 
+  function requireDevice() {
+    if (device) return device;
+    throw new Error('Device identity is not ready yet');
+  }
+
   function rememberRegion(next: Region) {
     setRegion(next);
-    // The country select and the dialling prefix are the same fact; keep them in step.
     setIssues((current) => ({ ...current, country: '', phone: '' }));
   }
 
@@ -77,17 +104,23 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
         asSeller,
         shopName: asSeller ? shopName : undefined,
         acceptTerms: true,
+        ...requireDevice(),
       });
 
-      // Send the first verification code to BOTH channels right away; a delivery hiccup must
-      // not block account creation — the buyer can resend from the code step below.
-      await api
-        .post('/api/auth/otp/request', { phone, purpose: 'REGISTER', defaultRegion: region })
+      const otp = await api
+        .post<OtpTicket>('/api/auth/otp/request', {
+          phone,
+          purpose: 'REGISTER',
+          defaultRegion: region,
+          ...requireDevice(),
+        })
         .catch(() => null);
 
       setShopCreated(Boolean(asSeller && result.shop));
       setSignedUpPhone(result.user.phone);
-      setSecondsLeft(60);
+      setRegisteredEmail(result.user.email);
+      setDevelopmentCode(otp?.devCode);
+      setSecondsLeft(otp?.cooldownSeconds ?? 60);
     } catch (failure) {
       if (failure instanceof ApiFailure) {
         setIssues(failure.issues);
@@ -105,15 +138,29 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
     if (!signedUpPhone) return;
     setOtpError(null);
     setOtpBusy(true);
-    const result = await signIn('phone-otp', { phone: signedUpPhone, code, redirect: false });
-    setOtpBusy(false);
-    if (!result || result.error) {
-      setOtpError('That code did not match. Check the latest email or SMS and try again.');
-      return;
+    try {
+      await api.post('/api/auth/otp/verify', {
+        phone: signedUpPhone,
+        code,
+        purpose: 'REGISTER',
+        defaultRegion: region,
+        ...requireDevice(),
+      });
+      const ticket = await api.post<TwoFactorTicket>('/api/auth/2fa/challenge', {
+        provider: 'password',
+        identifier: registeredEmail,
+        password,
+        ...requireDevice(),
+      });
+      setChallenge(ticket);
+      setCode('');
+      setSecondFactorCode('');
+      setSecondsLeft(ticket.cooldownSeconds);
+    } catch (failure) {
+      setOtpError(failure instanceof ApiFailure ? failure.message : 'That code did not match. Check the latest text message and try again.');
+    } finally {
+      setOtpBusy(false);
     }
-    if (count > 0) await mergeAfterSignIn();
-    router.replace(shopCreated ? '/seller' : callbackUrl);
-    router.refresh();
   }
 
   async function resendCode() {
@@ -121,13 +168,106 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
     setOtpError(null);
     setOtpBusy(true);
     try {
-      await api.post('/api/auth/otp/request', { phone: signedUpPhone, purpose: 'REGISTER', defaultRegion: region });
-      setSecondsLeft(60);
+      const ticket = await api.post<OtpTicket>('/api/auth/otp/request', {
+        phone: signedUpPhone,
+        purpose: 'REGISTER',
+        defaultRegion: region,
+        ...requireDevice(),
+      });
+      setDevelopmentCode(ticket.devCode);
+      setSecondsLeft(ticket.cooldownSeconds);
     } catch (failure) {
       setOtpError(failure instanceof ApiFailure ? failure.message : 'Could not resend the code');
     } finally {
       setOtpBusy(false);
     }
+  }
+
+  async function resendSecondFactor() {
+    if (!challenge) return;
+    setOtpError(null);
+    setOtpBusy(true);
+    try {
+      const ticket = await api.post<TwoFactorTicket>('/api/auth/2fa/resend', {
+        challengeId: challenge.challengeId,
+        ...requireDevice(),
+      });
+      setChallenge(ticket);
+      setSecondFactorCode('');
+      setSecondsLeft(ticket.cooldownSeconds);
+    } catch (failure) {
+      setOtpError(failure instanceof ApiFailure ? failure.message : 'Could not resend the second-factor code');
+    } finally {
+      setOtpBusy(false);
+    }
+  }
+
+  async function finishRegistration(event: React.FormEvent) {
+    event.preventDefault();
+    if (!challenge || !device) return;
+    setOtpError(null);
+    setOtpBusy(true);
+    try {
+      const result = await signIn('password', {
+        challengeId: challenge.challengeId,
+        code: secondFactorCode,
+        ...device,
+        redirect: false,
+      });
+      if (!result || result.error) {
+        setOtpError('That second-factor code did not match. Check your email and try again.');
+        return;
+      }
+      if (count > 0) await mergeAfterSignIn();
+      router.replace(shopCreated ? '/seller' : callbackUrl);
+      router.refresh();
+    } catch {
+      setOtpError('Could not complete registration. Check your connection and try again.');
+    } finally {
+      setOtpBusy(false);
+    }
+  }
+
+  if (challenge) {
+    return (
+      <div className="auth-card mx-auto max-w-lg">
+        <p className="mb-5 text-[11px] font-semibold tracking-[0.2em] text-bemz-800">SECURE YOUR ACCOUNT</p>
+        <h1 className="text-3xl font-semibold tracking-tight text-bemz-950">Check your email</h1>
+        <p className="mt-2 text-sm text-ink-600">{challenge.message}</p>
+        <div className="mt-5 flex items-start gap-3 rounded-xl border border-bemz-100 bg-bemz-50/60 p-4">
+          <Mail className="mt-0.5 size-5 shrink-0 text-bemz-800" aria-hidden="true" />
+          <p className="text-sm text-ink-600">
+            Enter the code sent to <span className="font-medium text-ink-900">{challenge.emailHint}</span> to finish creating your account.
+          </p>
+        </div>
+        {otpError && (
+          <p role="alert" className="mt-4 rounded-lg bg-clay-50 px-3 py-2 text-sm text-clay-800">
+            {otpError}
+          </p>
+        )}
+        <form className="mt-5 space-y-4" onSubmit={finishRegistration}>
+          <TextField
+            label="Second-factor code"
+            name="secondFactorCode"
+            value={secondFactorCode}
+            onChange={(event) => setSecondFactorCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            autoFocus
+            placeholder="000000"
+            hint={challenge.devCode ? `Development mode — the code is ${challenge.devCode}.` : 'This code is valid for a few minutes.'}
+          />
+          <div className="flex items-center gap-3">
+            <Button block size="lg" type="submit" loading={otpBusy} disabled={secondFactorCode.length !== 6}>
+              Create account <ArrowRight className="size-4" aria-hidden="true" />
+            </Button>
+            <Button variant="ghost" size="lg" type="button" disabled={secondsLeft > 0 || otpBusy} onClick={resendSecondFactor}>
+              {secondsLeft > 0 ? `${secondsLeft}s` : 'Resend'}
+            </Button>
+          </div>
+        </form>
+      </div>
+    );
   }
 
   if (signedUpPhone) {
@@ -141,13 +281,7 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
             : 'One last step before you start buying.'}
         </p>
         <p className="mt-3 text-sm text-ink-500">
-          We sent a 6-digit code to <span className="font-medium text-ink-800">{signedUpPhone}</span>
-          {email.trim() ? (
-            <>
-              {' '}and <span className="font-medium text-ink-800">{email.trim()}</span>
-            </>
-          ) : null}
-          . Enter it below.
+          We sent a 6-digit code to <span className="font-medium text-ink-800">{signedUpPhone}</span>. Enter it below, then confirm a separate code sent to your email.
         </p>
 
         {otpError && (
@@ -166,10 +300,10 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
             autoComplete="one-time-code"
             autoFocus
             placeholder="000000"
-            hint="The same code arrives by SMS and email — either one works."
+            hint={developmentCode ? `Development mode — the code is ${developmentCode}.` : 'This phone code is separate from the email code you will use next.'}
           />
           <div className="flex items-center gap-3">
-            <Button block size="lg" type="submit" loading={otpBusy} disabled={code.length !== 6}>
+            <Button block size="lg" type="submit" loading={otpBusy} disabled={code.length !== 6 || !device}>
               Verify and continue
             </Button>
             <Button variant="ghost" size="lg" type="button" disabled={secondsLeft > 0 || otpBusy} onClick={resendCode}>
@@ -178,13 +312,9 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
           </div>
         </form>
 
-        <button
-          type="button"
-          onClick={() => { setSignedUpPhone(null); setCode(''); setOtpError(null); }}
-          className="mt-4 text-sm text-bemz-700 underline"
-        >
-          Use a different number
-        </button>
+        <Link href="/login" className="mt-4 inline-block text-sm text-bemz-700 underline">
+          Account already created? Sign in
+        </Link>
       </div>
     );
   }
@@ -294,13 +424,13 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
 
         <CheckboxField
           label="I accept the buyer and seller terms"
-          description="Includes the delivery, returns and commission rules for your country."
+          description="Includes the delivery, returns, and commission rules for your country."
           checked={acceptTerms}
           onChange={(event) => setAcceptTerms(event.target.checked)}
         />
         {issues.acceptTerms && <p className="text-sm text-clay-700">{issues.acceptTerms}</p>}
 
-        <Button block size="lg" className="rounded-xl bg-bemz-800 hover:bg-bemz-900" type="submit" loading={busy} disabled={!acceptTerms}>
+        <Button block size="lg" className="rounded-xl bg-bemz-800 hover:bg-bemz-900" type="submit" loading={busy} disabled={!acceptTerms || !device}>
           {asSeller ? 'Create account and shop' : 'Create account'}
         </Button>
       </form>

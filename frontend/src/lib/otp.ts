@@ -1,16 +1,18 @@
 import 'server-only';
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { prisma, type PhoneOtpCode } from './prisma';
+import { Prisma, prisma, type PhoneOtpCode } from './prisma';
 import { env } from './env';
 import { normalisePhone, type SupportedRegion } from './phone';
 import { newOtpCode } from './ids';
 import { sendSms } from './sms';
 import { sendEmail, otpEmail, notifyAccountChange } from './email';
 import { ApiError, tooManyRequests } from './http';
+import { assertNoBannedIdentifier, type DeviceIdentity } from './auth/device-identity';
 
 /**
- * One-time-password flow — codes go to BOTH the phone (SMS) and the account email, so either
- * channel completes sign-in or verification. Codes are stored as an HMAC so a database dump
+ * LOGIN and REGISTER codes are sent only to the phone so they remain a distinct factor from
+ * the emailed sign-in challenge. Other purposes may also copy the code to email. Codes are
+ * stored as an HMAC so a database dump
  * cannot be replayed against the login endpoint, and every verification attempt is recorded
  * on the row.
  */
@@ -39,6 +41,7 @@ type RequestOtpInput = {
   defaultRegion?: SupportedRegion;
   /** When false, an unknown number is rejected (used by ORDER_CONFIRM / SELLER_VERIFY). */
   allowNewAccount?: boolean;
+  device?: DeviceIdentity;
 };
 
 export type RequestedOtp = {
@@ -56,6 +59,10 @@ export async function requestOtp(input: RequestOtpInput): Promise<RequestedOtp> 
   const existing = await prisma.user.findUnique({ where: { phone: phone.e164 } });
   if (!existing && !input.allowNewAccount) {
     throw new OtpError(404, 'account_not_found', 'No Bemz account uses this number yet');
+  }
+  await assertNoBannedIdentifier({ phone: phone.e164, email: existing?.email, device: input.device });
+  if (existing && ['SUSPENDED', 'BANNED', 'DELETED'].includes(existing.status)) {
+    throw new OtpError(403, 'forbidden', 'This account cannot request a verification code');
   }
   if (existing?.lockedUntil && existing.lockedUntil > new Date()) {
     throw new OtpError(
@@ -106,9 +113,7 @@ export async function requestOtp(input: RequestOtpInput): Promise<RequestedOtp> 
 
   await sendSms({ to: phone.e164, message, userId: existing?.id });
 
-  // Same code by email. A failing inbox must not strand the SMS path — the notification row
-  // records FAILED and the buyer can still use the text message.
-  if (existing?.email) {
+  if (input.purpose !== 'LOGIN' && input.purpose !== 'REGISTER' && existing?.email) {
     const email = otpEmail(code, config.OTP_TTL_SECONDS);
     await sendEmail({ to: existing.email, ...email, userId: existing.id, template: 'otp' }).catch((error) => {
       console.error('[otp:email] delivery failed', error);
@@ -136,6 +141,7 @@ export async function verifyOtp(params: {
   defaultRegion?: SupportedRegion;
   /** Required when the flow creates an account (LOGIN for a brand-new number). */
   name?: string;
+  device?: DeviceIdentity;
 }): Promise<VerifiedOtp> {
   const phone = normalisePhone(params.phone, params.defaultRegion ?? 'UG');
   const hashed = hashCode(phone.e164, params.purpose, params.code.trim());
@@ -155,22 +161,12 @@ export async function verifyOtp(params: {
   }
 
   if (candidate.attempts >= candidate.maxAttempts) {
-    await prisma.phoneOtpCode.update({ where: { id: candidate.id }, data: { consumedAt: new Date() } });
+    await prisma.phoneOtpCode.updateMany({
+      where: { id: candidate.id, consumedAt: null },
+      data: { consumedAt: new Date() },
+    });
     throw new OtpError(429, 'otp_attempts_exhausted', 'Too many wrong attempts. Request a new code.');
   }
-
-  if (!constantTimeEquals(candidate.codeHash, hashed)) {
-    await prisma.phoneOtpCode.update({
-      where: { id: candidate.id },
-      data: { attempts: { increment: 1 } },
-    });
-    throw new OtpError(401, 'otp_invalid', 'That code is not correct.');
-  }
-
-  await prisma.phoneOtpCode.update({
-    where: { id: candidate.id },
-    data: { consumedAt: new Date(), attempts: { increment: 1 } },
-  });
 
   const now = new Date();
   const user = await prisma.user.findUnique({ where: { phone: phone.e164 } });
@@ -180,17 +176,54 @@ export async function verifyOtp(params: {
   if (!user) {
     throw new OtpError(404, 'account_not_found', 'No Bemz account uses this number yet — register first');
   }
+  await assertNoBannedIdentifier({ phone: phone.e164, email: user.email, device: params.device });
+  if (['SUSPENDED', 'BANNED', 'DELETED'].includes(user.status)) {
+    throw new OtpError(403, 'forbidden', 'This account cannot use a verification code');
+  }
 
-  const updated = await prisma.user.update({
-    where: { id: user.id },
-    data: {
-      phoneVerified: user.phoneVerified ?? now,
-      emailVerified: user.email ? (user.emailVerified ?? now) : user.emailVerified,
-      status: user.status === 'PENDING_VERIFICATION' ? 'ACTIVE' : user.status,
-      lastLoginAt: now,
-      failedLoginCount: 0,
+  if (!constantTimeEquals(candidate.codeHash, hashed)) {
+    await prisma.phoneOtpCode.updateMany({
+      where: {
+        id: candidate.id,
+        consumedAt: null,
+        expiresAt: { gt: new Date() },
+        attempts: { lt: candidate.maxAttempts },
+      },
+      data: { attempts: { increment: 1 } },
+    });
+    throw new OtpError(401, 'otp_invalid', 'That code is not correct.');
+  }
+
+  const consumedAt = new Date();
+  const consumed = await prisma.phoneOtpCode.updateMany({
+    where: {
+      id: candidate.id,
+      consumedAt: null,
+      expiresAt: { gt: consumedAt },
+      attempts: { lt: candidate.maxAttempts },
     },
+    data: { consumedAt, attempts: { increment: 1 } },
   });
+  if (consumed.count !== 1) {
+    throw new OtpError(410, 'otp_expired', 'That code has already been used. Request a new one.');
+  }
+
+  let updated: Prisma.UserGetPayload<object>;
+  try {
+    updated = await prisma.user.update({
+      where: { id: user.id, status: { notIn: ['SUSPENDED', 'BANNED', 'DELETED'] } },
+      data: {
+        phoneVerified: user.phoneVerified ?? now,
+        status: user.status === 'PENDING_VERIFICATION' && params.purpose === 'REGISTER' ? 'ACTIVE' : user.status,
+        failedLoginCount: 0,
+      },
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+      throw new OtpError(403, 'forbidden', 'This account cannot use a verification code');
+    }
+    throw error;
+  }
 
   if ((!user.phoneVerified && updated.phoneVerified) || (!user.emailVerified && updated.emailVerified) || user.status !== updated.status) {
     await notifyAccountChange({

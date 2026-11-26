@@ -7,7 +7,7 @@ import { AFRICAN_CURRENCIES, AFRICAN_COUNTRY_CODES } from '../geo-africa';
 
 export const CURRENCIES = AFRICAN_CURRENCIES;
 export const COUNTRY_CODES = AFRICAN_COUNTRY_CODES;
-export const USER_ROLES = ['BUYER', 'SELLER', 'ADMIN'] as const;
+export const USER_ROLES = ['BUYER', 'SELLER', 'ADMIN', 'SUPER_ADMIN'] as const;
 export const ACCOUNT_STATUSES = ['ACTIVE', 'PENDING_VERIFICATION', 'SUSPENDED', 'BANNED', 'DELETED'] as const;
 
 export const PRODUCT_STATUSES = ['DRAFT', 'PENDING_REVIEW', 'ACTIVE', 'REJECTED', 'ARCHIVED'] as const;

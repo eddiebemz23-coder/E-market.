@@ -30,8 +30,8 @@ export const GET = withRoute<{ userId: string }>(
  * trail. The JWT is not revoked — it cannot be — which is why every guarded request re-reads the
  * user row and a banned account is cut off on its next call rather than in thirty days.
  *
- * Admin accounts are refused outright. There is no role above ADMIN in this build, so restricting
- * one has to happen in the database with two people watching.
+ * Platform-team accounts are refused outright. Restricting an ADMIN or SUPER_ADMIN has to happen
+ * in the database with two people watching.
  */
 export const PATCH = withRoute<{ userId: string }>(
   async (request: Request, context: RouteContext<{ userId: string }>) => {

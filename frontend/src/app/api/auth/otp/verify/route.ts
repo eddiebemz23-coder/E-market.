@@ -44,6 +44,9 @@ export const POST = withRoute(async (request: Request) => {
     purpose: body.purpose,
     code: body.code,
     defaultRegion: body.defaultRegion,
+    device: body.deviceId
+      ? { deviceId: body.deviceId, deviceFingerprint: body.deviceFingerprint }
+      : undefined,
   });
 
   const user = await prisma.user.findUniqueOrThrow({

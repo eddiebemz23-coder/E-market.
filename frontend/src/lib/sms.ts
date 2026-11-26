@@ -103,7 +103,7 @@ async function resolveUserId(phone: string): Promise<string> {
   // Notification.userId is required, so gateway-level messages with no account yet
   // are attributed to the platform ops account (created by the seed).
   if (user) return user.id;
-  const ops = await prisma.user.findFirst({ where: { role: 'ADMIN' }, select: { id: true } });
+  const ops = await prisma.user.findFirst({ where: { role: { in: ['ADMIN', 'SUPER_ADMIN'] } }, select: { id: true } });
   if (ops) return ops.id;
   throw new Error('No admin account exists to attribute an orphan notification to — run the seed');
 }

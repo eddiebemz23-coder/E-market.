@@ -259,7 +259,7 @@ export type ProductDetailRow = Prisma.ProductGetPayload<{ include: typeof detail
  */
 export async function getProductForShop(shopSlug: string, productSlug: string): Promise<ProductDetailRow> {
   const product = await prisma.product.findFirst({
-    where: { slug: productSlug, deletedAt: null, shop: { is: { slug: shopSlug, deletedAt: null } } },
+    where: { slug: productSlug, deletedAt: null, shop: { is: { slug: shopSlug, deletedAt: null, status: { not: 'BANNED' } } } },
     include: detailInclude,
   });
   if (!product) throw notFound('That listing is not here any more');

@@ -30,6 +30,7 @@ export function SiteHeader() {
   }, [pathname]);
 
   const role = session?.user?.role;
+  const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
 
   if (pathname === '/login' || pathname === '/register') {
     return (
@@ -84,7 +85,7 @@ export function SiteHeader() {
         </form>
 
         <nav className="flex items-center gap-1">
-          {role === 'SELLER' || role === 'ADMIN' ? (
+          {role === 'SELLER' ? (
             <Link
               href="/seller"
               className="hidden items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-ink-700 hover:bg-ink-100 lg:inline-flex"
@@ -100,7 +101,7 @@ export function SiteHeader() {
             </Link>
           )}
 
-          {role === 'ADMIN' && (
+          {isAdmin && (
             <Link href="/admin" className="hidden rounded-lg px-3 py-2 text-sm font-medium text-ink-700 hover:bg-ink-100 lg:block">
               Admin
             </Link>
@@ -124,10 +125,10 @@ export function SiteHeader() {
                   <MenuLink href="/orders" icon={<Package className="size-4" />}>My orders</MenuLink>
                   <MenuLink href="/account/addresses" icon={<MapPin className="size-4" />}>Delivery addresses</MenuLink>
                   <MenuLink href="/account" icon={<User className="size-4" />}>Account settings</MenuLink>
-                  {(role === 'SELLER' || role === 'ADMIN') && (
+                  {role === 'SELLER' && (
                     <MenuLink href="/seller" icon={<Store className="size-4" />}>Seller dashboard</MenuLink>
                   )}
-                  {role === 'ADMIN' && <MenuLink href="/admin" icon={<LayoutGrid className="size-4" />}>Admin dashboard</MenuLink>}
+                  {isAdmin && <MenuLink href="/admin" icon={<LayoutGrid className="size-4" />}>Admin dashboard</MenuLink>}
                   <div className="my-1 h-px bg-ink-100" />
                   <button
                     type="button"

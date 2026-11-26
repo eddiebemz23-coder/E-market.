@@ -1,6 +1,6 @@
 import 'server-only';
 import { notFound, redirect } from 'next/navigation';
-import { getSessionUser, type AuthenticatedUser } from './auth/guards';
+import { getSessionUser, isAdminRole, type AuthenticatedUser } from './auth/guards';
 
 /**
  * The one entry condition every `/admin/**` page shares.
@@ -13,7 +13,7 @@ import { getSessionUser, type AuthenticatedUser } from './auth/guards';
 export async function adminPage(pathname: string): Promise<AuthenticatedUser> {
   const user = await getSessionUser();
   if (!user) redirect(`/login?callbackUrl=${encodeURIComponent(pathname)}`);
-  if (user.role !== 'ADMIN') notFound();
+  if (!isAdminRole(user.role)) notFound();
 
   return user;
 }

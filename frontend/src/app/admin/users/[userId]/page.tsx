@@ -35,9 +35,15 @@ const SHOP_STATUS_TONE: Record<string, BadgeTone> = {
   ACTIVE: 'success',
   SUSPENDED: 'warning',
   CLOSED: 'neutral',
+  BANNED: 'danger',
 };
 
-const ROLE_LABEL: Record<string, string> = { BUYER: 'Buyer', SELLER: 'Seller', ADMIN: 'Platform team' };
+const ROLE_LABEL: Record<string, string> = {
+  BUYER: 'Buyer',
+  SELLER: 'Seller',
+  ADMIN: 'Platform team',
+  SUPER_ADMIN: 'Super admin',
+};
 
 const KYC_TONE: Record<string, BadgeTone> = {
   NOT_SUBMITTED: 'neutral',
@@ -78,7 +84,7 @@ export default async function AdminUserCasePage({
   const { account, shops, orders, recentPayments } = detail;
 
   const name = account.name ?? 'Account with no name';
-  const isStaff = account.role === 'ADMIN';
+  const isStaff = account.role === 'ADMIN' || account.role === 'SUPER_ADMIN';
   const dialTarget = account.phone ? `tel:${account.phone.replace(/[^+\d]/g, '')}` : null;
 
   return (
@@ -92,6 +98,11 @@ export default async function AdminUserCasePage({
           <Badge tone={ACCOUNT_TONE[account.status] ?? 'neutral'}>{humanise(account.status)}</Badge>
           <Badge tone="neutral">{ROLE_LABEL[account.role] ?? humanise(account.role)}</Badge>
         </div>
+        {account.bannedAt && (
+          <p className="mt-2 text-xs text-clay-700">
+            Permanently banned {formatDateTime(account.bannedAt)}. Known email, phone and device identifiers cannot sign in or register again.
+          </p>
+        )}
         <p className="mt-1 text-xs text-ink-500">
           Joined {formatDate(account.createdAt)} ·{' '}
           {account.lastLoginAt ? `last signed in ${formatDateTime(account.lastLoginAt)}` : 'has never signed in'}
@@ -273,9 +284,11 @@ export default async function AdminUserCasePage({
           </div>
         ) : (
           <p className="mt-3 text-sm text-ink-500">
-            {account.status === 'SUSPENDED' || account.status === 'BANNED'
-              ? 'This account is restricted — restore access below before verifying it.'
-              : 'Every channel on this account is verified.'}
+            {account.status === 'BANNED'
+              ? 'This account is permanently banned and cannot be verified or restored.'
+              : account.status === 'SUSPENDED'
+                ? 'This account is suspended — restore access below before verifying it.'
+                : 'Every channel on this account is verified.'}
           </p>
         )}
       </section>
@@ -284,19 +297,17 @@ export default async function AdminUserCasePage({
         <h2 className="text-sm font-semibold uppercase tracking-wide text-ink-500">Restrict this account</h2>
         {isStaff ? (
           <p className="mt-2 max-w-prose text-sm text-ink-700">
-            This is a platform-team account. There is no role above <span className="tabular">ADMIN</span> in
-            this build, so the API refuses to suspend or ban one — an admin is taken out of the database
-            by two people watching, not by a button a single colleague can press. Nothing about their
-            orders, reviews or payouts is deleted either way, because a dispute trail has to keep
-            pointing at a real person.
+            This is a platform-team account. The API refuses to suspend or ban one — staff access is
+            changed in the database by two people watching, not by a button a single colleague can
+            press. Nothing about their orders, reviews or payouts is deleted, because a dispute trail
+            has to keep pointing at a real person.
           </p>
         ) : (
           <>
             <p className="mt-2 max-w-prose text-sm text-ink-600">
-              Suspension and a ban are both a status, not a deletion: the listings stay, the reviews
-              stay, and payouts already sent stay paid. Their next request is refused at the guard, which
-              re-reads this row — an existing signed-in session stops working on the next call rather than
-              when it expires, because a token cannot be recalled.
+              Suspension is temporary. A ban is permanent and snapshots the account&rsquo;s known email,
+              phone and device hashes into a denylist, so those identifiers cannot sign in or register
+              another account. Orders, reviews and payouts already sent are kept for the dispute trail.
             </p>
             <div className="mt-4">
               <AdminDecisionForm
@@ -304,13 +315,15 @@ export default async function AdminUserCasePage({
                 method="PATCH"
                 field="status"
                 subject={name}
-                choices={[
-                  {
-                    value: 'ACTIVE',
-                    label: 'Restore access',
-                    variant: 'primary',
-                    hint: 'Clears a suspension or a ban. The account can sign in and check out again.',
-                  },
+                choices={account.status === 'BANNED' ? [] : [
+                  ...(account.status === 'SUSPENDED'
+                    ? [{
+                        value: 'ACTIVE',
+                        label: 'Restore access',
+                        variant: 'primary' as const,
+                        hint: 'Clears the suspension. The account can sign in and check out again.',
+                      }]
+                    : []),
                   {
                     value: 'SUSPENDED',
                     label: 'Suspend',
@@ -320,14 +333,17 @@ export default async function AdminUserCasePage({
                   },
                   {
                     value: 'BANNED',
-                    label: 'Ban',
+                    label: 'Ban permanently',
                     variant: 'danger',
                     needsReason: true,
-                    hint: 'Permanent. Their stalls are not closed by this — pause those from the stall page too.',
+                    hint: 'Irreversible. Their known email, phone and devices cannot sign in or register again.',
                   },
                 ]}
               />
             </div>
+            {account.status === 'BANNED' && (
+              <p className="mt-3 text-sm font-medium text-clay-700">This account is permanently banned. No restore action is available.</p>
+            )}
           </>
         )}
 

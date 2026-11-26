@@ -186,10 +186,17 @@ export default async function AdminAuditPage({
                   </div>
 
                   <p className="mt-1 text-xs text-ink-600">
-                    <Link href={`/admin/users/${entry.actor.id}`} className="font-medium text-bemz-700 underline-offset-2 hover:underline">
-                      {entry.actor.name ?? 'Account with no name'}
-                    </Link>{' '}
-                    <span className="text-ink-400">({humanise(entry.actor.role)})</span> · {formatDateTime(entry.createdAt)}
+                    {entry.actor ? (
+                      <>
+                        <Link href={`/admin/users/${entry.actor.id}`} className="font-medium text-bemz-700 underline-offset-2 hover:underline">
+                          {entry.actor.name ?? 'Account with no name'}
+                        </Link>{' '}
+                        <span className="text-ink-400">({humanise(entry.actor.role)})</span>
+                      </>
+                    ) : (
+                      <span className="font-medium text-ink-700">Bemz system</span>
+                    )}{' '}
+                    · {formatDateTime(entry.createdAt)}
                   </p>
 
                   {entry.reason && (

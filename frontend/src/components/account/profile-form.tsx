@@ -15,6 +15,7 @@ interface ProfilePatch {
   languageCode?: 'en' | 'sw' | 'lg';
   marketingOptIn?: boolean;
   whatsappOptIn?: boolean;
+  currentPassword?: string;
 }
 
 /**
@@ -41,6 +42,7 @@ export function ProfileForm({
   const toast = useToast();
   const [name, setName] = useState(profile.name ?? '');
   const [email, setEmail] = useState(profile.email ?? '');
+  const [currentPassword, setCurrentPassword] = useState('');
   const [gender, setGender] = useState(profile.gender ?? 'UNDISCLOSED');
   const [currency, setCurrency] = useState(profile.preferredCurrency);
   const [language, setLanguage] = useState(profile.languageCode);
@@ -62,6 +64,7 @@ export function ProfileForm({
       languageCode: language as ProfilePatch['languageCode'],
       marketingOptIn: marketing,
       whatsappOptIn: whatsapp,
+      ...(email.trim().toLowerCase() !== (profile.email ?? '').toLowerCase() ? { currentPassword } : {}),
     };
 
     try {
@@ -100,8 +103,19 @@ export function ProfileForm({
           maxLength={160}
           placeholder="optional@example.com"
           error={issues.email}
-          hint="Optional. Receipts and disputes still go by SMS first."
+          hint="Used for receipts and your mandatory second-factor sign-in code."
         />
+        {email.trim().toLowerCase() !== (profile.email ?? '').toLowerCase() && (
+          <TextField
+            label="Current password"
+            type="password"
+            value={currentPassword}
+            onChange={(event) => setCurrentPassword(event.target.value)}
+            autoComplete="current-password"
+            error={issues.currentPassword}
+            hint="Required only when changing your email address."
+          />
+        )}
         <SelectField
           label="Gender"
           value={gender}

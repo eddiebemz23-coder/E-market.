@@ -9,13 +9,14 @@ import { uniqueSlug, shopSlugTaken } from '../slug';
 import type { registerSchema, updateProfileSchema, shippingAddressSchema, updateAddressSchema } from '../validation/auth';
 import type { payoutAccountSchema } from '../validation/catalog';
 import { notifyAccountChange } from '../email';
+import { assertNoBannedIdentifier, recordAccountIdentity } from '../auth/device-identity';
 
 /**
  * Account, profile and address book operations shared by the API routes.
  *
- * Everything here keys off the E.164 phone number, because in Uganda and Kenya the phone
- * is the account: email is optional, and a buyer who loses a SIM can still be recognised
- * by support from their number.
+ * Phone remains the primary contact where supplied, while email is required for mandatory
+ * two-factor authentication. Registered devices help support recognise a buyer who loses
+ * access to a SIM.
  */
 
 export type RegisterInput = z.infer<typeof registerSchema>;
@@ -59,6 +60,8 @@ export type RegisterResult = {
 
 export async function registerAccount(input: RegisterInput): Promise<RegisterResult> {
   const phone = normalisePhone(input.phone, input.country);
+  const device = { deviceId: input.deviceId, deviceFingerprint: input.deviceFingerprint };
+  await assertNoBannedIdentifier({ email: input.email, phone: phone.e164, device });
 
   const existing = await prisma.user.findUnique({ where: { phone: phone.e164 }, select: { id: true } });
   if (existing) {
@@ -80,7 +83,7 @@ export async function registerAccount(input: RegisterInput): Promise<RegisterRes
     data: {
       name: input.name,
       phone: phone.e164,
-      // Neither channel is proven until the first dual-channel OTP is confirmed.
+      // Neither channel is proven until the phone OTP and emailed 2FA challenge are confirmed.
       phoneVerified: null,
       email: input.email,
       emailVerified: null,
@@ -89,10 +92,10 @@ export async function registerAccount(input: RegisterInput): Promise<RegisterRes
       status: 'PENDING_VERIFICATION',
       countryId: country.id,
       preferredCurrency: 'USD',
-      lastLoginAt: new Date(),
     },
     select: publicUserSelect,
   });
+  await recordAccountIdentity(user.id, { email: user.email, phone: user.phone, device });
 
   let shop: RegisterResult['shop'] = null;
   if (input.asSeller && input.shopName) {
@@ -187,7 +190,7 @@ export async function loadMe(userId: string) {
 export async function updateProfile(userId: string, patch: ProfilePatch) {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { ...publicUserSelect, gender: true, marketingOptIn: true, whatsappOptIn: true },
+    select: { ...publicUserSelect, gender: true, marketingOptIn: true, whatsappOptIn: true, passwordHash: true },
   });
   if (!user) throw notFound('Account not found');
 
@@ -205,12 +208,16 @@ export async function updateProfile(userId: string, patch: ProfilePatch) {
   if (supplied.length === 0) throw unprocessable('Nothing to update');
   const changed = supplied.filter((field) => patch[field] !== user[field]);
   if (changed.length === 0) {
-    const { gender, marketingOptIn, whatsappOptIn, ...profile } = user;
+    const { gender, marketingOptIn, whatsappOptIn, passwordHash, ...profile } = user;
     return profile;
   }
 
   const data: Record<string, unknown> = Object.fromEntries(changed.map((field) => [field, patch[field]]));
   if (changed.includes('email')) {
+    if (!user.passwordHash || !patch.currentPassword || !(await verifyPassword(patch.currentPassword, user.passwordHash))) {
+      throw forbidden('Enter your current password to change the email address');
+    }
+    await assertNoBannedIdentifier({ email: patch.email });
     const taken = await prisma.user.findFirst({
       where: { email: patch.email, NOT: { id: userId } },
       select: { id: true },
@@ -219,7 +226,26 @@ export async function updateProfile(userId: string, patch: ProfilePatch) {
     data.emailVerified = null;
   }
 
-  const updated = await prisma.user.update({ where: { id: userId }, data, select: publicUserSelect });
+  let updated: Prisma.UserGetPayload<{ select: typeof publicUserSelect }>;
+  try {
+    updated = await prisma.user.update({
+      where: { id: userId, status: { not: 'BANNED' } },
+      data,
+      select: publicUserSelect,
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+      throw conflict('A permanently banned account cannot be changed');
+    }
+    throw error;
+  }
+  if (changed.includes('email') && updated.email) {
+    await prisma.twoFactorChallenge.updateMany({
+      where: { userId, consumedAt: null },
+      data: { consumedAt: new Date() },
+    });
+    await recordAccountIdentity(userId, { email: updated.email });
+  }
   await notifyAccountChange({
     userId,
     recipients: [user.email, updated.email],

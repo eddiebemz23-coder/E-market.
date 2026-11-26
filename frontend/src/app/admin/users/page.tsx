@@ -30,7 +30,12 @@ const STATUS_TONE: Record<string, BadgeTone> = {
   DELETED: 'neutral',
 };
 
-const ROLE_LABEL: Record<string, string> = { BUYER: 'Buyer', SELLER: 'Seller', ADMIN: 'Platform team' };
+const ROLE_LABEL: Record<string, string> = {
+  BUYER: 'Buyer',
+  SELLER: 'Seller',
+  ADMIN: 'Platform team',
+  SUPER_ADMIN: 'Super admin',
+};
 
 const STATUS_OPTIONS = [
   { value: '', label: 'Any status' },
@@ -137,6 +142,7 @@ export default async function AdminUsersPage({
               <option value="BUYER">Buyers</option>
               <option value="SELLER">Sellers</option>
               <option value="ADMIN">Platform team</option>
+              <option value="SUPER_ADMIN">Super admins</option>
             </select>
           </div>
           <div>

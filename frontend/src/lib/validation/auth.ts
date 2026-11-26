@@ -4,11 +4,21 @@ import { COUNTRY_CODES, CURRENCIES } from './enums';
 
 /** Sign-in, registration and profile. Email AND password are compulsory at registration. */
 
+export const deviceIdentityShape = {
+  deviceId: z.string().uuid('A valid device identifier is required'),
+  deviceFingerprint: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{16,64}$/i, 'A valid device fingerprint is required'),
+};
+
 export const otpRequestSchema = z.object({
   phone,
   /** REGISTER confirms a freshly created account; ORDER_CONFIRM/SELLER_VERIFY need an existing one. */
   purpose: z.enum(['LOGIN', 'REGISTER', 'ORDER_CONFIRM', 'SELLER_VERIFY']).default('LOGIN'),
   defaultRegion: z.enum(COUNTRY_CODES).optional(),
+  deviceId: z.string().uuid().optional(),
+  deviceFingerprint: z.string().trim().regex(/^[a-f0-9]{16,64}$/i).optional(),
 });
 
 export const otpVerifySchema = z.object({
@@ -16,15 +26,33 @@ export const otpVerifySchema = z.object({
   code: z
     .string()
     .trim()
-    .regex(/^[0-9]{6}$/, 'Enter the 6-digit code sent to your phone and email'),
+    .regex(/^[0-9]{6}$/, 'Enter the 6-digit code sent to your phone'),
   purpose: z.enum(['LOGIN', 'REGISTER', 'ORDER_CONFIRM', 'SELLER_VERIFY']).default('LOGIN'),
   name: optionalText(80),
   defaultRegion: z.enum(COUNTRY_CODES).optional(),
+  deviceId: z.string().uuid().optional(),
+  deviceFingerprint: z.string().trim().regex(/^[a-f0-9]{16,64}$/i).optional(),
 });
 
-export const passwordLoginSchema = z.object({
-  identifier: z.string().trim().min(3, 'Enter your phone number or email').max(160),
-  password: z.string().min(1, 'Enter your password').max(200),
+export const twoFactorChallengeSchema = z.discriminatedUnion('provider', [
+  z.object({
+    provider: z.literal('password'),
+    identifier: z.string().trim().min(3).max(160),
+    password: z.string().min(1).max(200),
+    ...deviceIdentityShape,
+  }),
+  z.object({
+    provider: z.literal('phone-otp'),
+    phone,
+    code: z.string().trim().regex(/^[0-9]{6}$/, 'Enter the 6-digit code'),
+    defaultRegion: z.enum(COUNTRY_CODES).optional(),
+    ...deviceIdentityShape,
+  }),
+]);
+
+export const twoFactorResendSchema = z.object({
+  challengeId: z.string().trim().min(20).max(80),
+  ...deviceIdentityShape,
 });
 
 export const registerSchema = z
@@ -46,6 +74,7 @@ export const registerSchema = z
     acceptTerms: z.literal(true, {
       errorMap: () => ({ message: 'You must accept the seller and buyer terms' }),
     }),
+    ...deviceIdentityShape,
   })
   .refine(
     (value) => value.asSeller && !value.shopName ? false : true,
@@ -70,6 +99,7 @@ export const updateProfileSchema = z.object({
   languageCode: z.enum(['en', 'sw', 'lg']).optional(),
   marketingOptIn: z.boolean().optional(),
   whatsappOptIn: z.boolean().optional(),
+  currentPassword: z.string().min(1).max(200).optional(),
 });
 
 export const changePasswordSchema = z.object({
