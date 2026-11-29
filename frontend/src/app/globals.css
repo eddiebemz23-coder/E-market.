@@ -65,6 +65,42 @@
     @apply rounded-card border border-ink-200/70 bg-white shadow-card;
   }
 
+  .legal-copy {
+    @apply space-y-4 text-[15px] leading-7 text-ink-700;
+  }
+
+  .legal-copy p {
+    @apply m-0;
+  }
+
+  .legal-copy strong {
+    @apply font-semibold text-ink-900;
+  }
+
+  .legal-copy a {
+    @apply font-medium text-bemz-700 underline decoration-bemz-200 underline-offset-2 hover:decoration-bemz-600;
+  }
+
+  .legal-copy ul {
+    @apply list-disc space-y-2 pl-5;
+  }
+
+  .legal-copy ol {
+    @apply list-decimal space-y-2 pl-5;
+  }
+
+  .legal-copy li::marker {
+    @apply text-bemz-600;
+  }
+
+  .legal-copy h3 {
+    @apply pt-2 text-base font-semibold text-ink-900;
+  }
+
+  .legal-copy > :first-child {
+    @apply mt-0;
+  }
+
   .auth-card {
     @apply w-full rounded-3xl border border-white/90 bg-white/90 p-6 backdrop-blur-sm sm:p-10;
     box-shadow: 0 24px 80px -32px rgb(28 77 52 / 25%), 0 4px 20px rgb(122 58 87 / 4%);

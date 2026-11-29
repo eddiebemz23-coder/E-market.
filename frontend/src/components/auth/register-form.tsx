@@ -423,8 +423,31 @@ export function RegisterForm({ initialSeller = false, callbackUrl = '/' }: { ini
         </div>
 
         <CheckboxField
-          label="I accept the buyer and seller terms"
-          description="Includes the delivery, returns, and commission rules for your country."
+          label={
+            <>
+              I accept the{' '}
+              <Link
+                href="/terms"
+                target="_blank"
+                rel="noreferrer"
+                onClick={(event) => event.stopPropagation()}
+                className="font-semibold text-bemz-700 underline underline-offset-2 hover:text-bemz-900"
+              >
+                Terms &amp; Conditions<span className="sr-only"> (opens in a new tab)</span>
+              </Link>{' '}
+              and have read the{' '}
+              <Link
+                href="/privacy"
+                target="_blank"
+                rel="noreferrer"
+                onClick={(event) => event.stopPropagation()}
+                className="font-semibold text-bemz-700 underline underline-offset-2 hover:text-bemz-900"
+              >
+                Privacy Policy<span className="sr-only"> (opens in a new tab)</span>
+              </Link>.
+            </>
+          }
+          description="Includes the delivery, returns, commission, account, data, and marketplace safety rules that apply to you."
           checked={acceptTerms}
           onChange={(event) => setAcceptTerms(event.target.checked)}
         />

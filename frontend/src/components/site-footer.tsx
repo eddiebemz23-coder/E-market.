@@ -67,9 +67,17 @@ export function SiteFooter() {
       </div>
 
       <div className="border-t border-ink-100 py-4">
-        <p className="container-page text-xs text-ink-400">
-          Prices shown include VAT where it applies. © {new Date().getFullYear()} Bemz Africa Marketplace.
-        </p>
+        <div className="container-page flex flex-col gap-3 text-xs text-ink-400 sm:flex-row sm:items-center sm:justify-between">
+          <p>Prices shown include VAT where it applies. © {new Date().getFullYear()} Bemz Africa Marketplace.</p>
+          <nav aria-label="Legal" className="flex flex-wrap items-center gap-x-5 gap-y-2">
+            <Link href="/privacy" className="text-ink-500 hover:text-bemz-700">
+              Privacy Policy
+            </Link>
+            <Link href="/terms" className="text-ink-500 hover:text-bemz-700">
+              Terms &amp; Conditions
+            </Link>
+          </nav>
+        </div>
       </div>
     </footer>
   );
