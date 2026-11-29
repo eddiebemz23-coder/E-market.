@@ -189,6 +189,12 @@ const SECTIONS: LegalSection[] = [
           <li>Lodge a complaint with the relevant data-protection or consumer authority in your country.</li>
         </ul>
         <p>
+          You can request account closure from your account settings. The request takes effect only after an app admin
+          approves it. If approved, we close the account, remove profile sign-in details, and email a confirmation to the
+          address on file. Records that must be retained for orders, payments, disputes, security, or law are handled as
+          described in this policy.
+        </p>
+        <p>
           To exercise a right, email <a href="mailto:eddiebemz23@gmail.com">eddiebemz23@gmail.com</a> or use the Bemz
           Africa support or contact channel shown in the app or on the website. We may need to verify your identity and
           may keep limited information to document a request or enforce a lawful ban. Account closure does not erase

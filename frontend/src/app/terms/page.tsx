@@ -425,9 +425,11 @@ const SECTIONS: LegalSection[] = [
           by law; separate consent will be obtained where required.
         </p>
         <p>
-          You may stop using Bemz Africa and request account closure through the available support channel. Closure is
-          subject to active orders, refunds, disputes, legal retention, security, and amounts owed. We may suspend or
-          terminate access for breach, fraud, security risks, inactivity, legal requirements, or permanent bans.
+          You may stop using Bemz Africa and request account closure from your account settings. A closure request does not
+          take effect until an app admin approves it. If approved, we close the account, remove profile sign-in details, and
+          send a confirmation email to the address on file. Closure remains subject to active orders, refunds, disputes, legal
+          retention, security, and amounts owed. We may suspend or terminate access for breach, fraud, security risks, inactivity,
+          legal requirements, or permanent bans.
         </p>
         <p>
           If a provision is found unenforceable, the remaining provisions continue to apply. A failure to enforce a

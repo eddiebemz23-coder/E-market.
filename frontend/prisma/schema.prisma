@@ -36,6 +36,17 @@ enum AccountStatus {
   DELETED
 }
 
+enum AccountClosureStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum AccountClosureDecisionValue {
+  APPROVE
+  REJECT
+}
+
 enum AccountIdentifierKind {
   EMAIL
   PHONE
@@ -533,35 +544,71 @@ model User {
   banReason         String?
   deletedAt         DateTime?     @db.Timestamptz(6)
 
-  accounts              Account[]
-  identifiers           AccountIdentifier[]
-  devices               UserDevice[]
-  twoFactorChallenges   TwoFactorChallenge[]
-  sessions              Session[]
-  addresses             ShippingAddress[]
-  carts                 Cart[]
-  orders                Order[]              @relation("BuyerOrders")
-  orderGroups           OrderGroup[]
-  reviews               Review[]
-  reviewVotes           ReviewVote[]
-  wishlistEntries       WishlistEntry[]
-  shopsOwned            Shop[]               @relation("ShopOwner")
-  productAnswers        ProductQuestion[]
-  productAnswersReplied ProductAnswer[]
-  inventoryMovements    InventoryMovement[]
-  couponRedemptions     CouponRedemption[]
-  promotions            Promotion[]
-  payouts               Payout[]
-  auditLogs             AuditLog[]
-  kycReviews            KycDocument[]        @relation("KycReviewer")
-  notifications         Notification[]
-  otpCodes              PhoneOtpCode[]
-  createdAt             DateTime             @default(now()) @db.Timestamptz(6)
-  updatedAt             DateTime             @updatedAt @db.Timestamptz(6)
+  accounts                 Account[]
+  identifiers              AccountIdentifier[]
+  devices                  UserDevice[]
+  twoFactorChallenges      TwoFactorChallenge[]
+  sessions                 Session[]
+  addresses                ShippingAddress[]
+  carts                    Cart[]
+  orders                   Order[]                  @relation("BuyerOrders")
+  orderGroups              OrderGroup[]
+  reviews                  Review[]
+  reviewVotes              ReviewVote[]
+  wishlistEntries          WishlistEntry[]
+  shopsOwned               Shop[]                   @relation("ShopOwner")
+  productAnswers           ProductQuestion[]
+  productAnswersReplied    ProductAnswer[]
+  inventoryMovements       InventoryMovement[]
+  couponRedemptions        CouponRedemption[]
+  promotions               Promotion[]
+  payouts                  Payout[]
+  auditLogs                AuditLog[]
+  kycReviews               KycDocument[]            @relation("KycReviewer")
+  notifications            Notification[]
+  closureRequest           AccountClosureRequest?
+  closureRequestsReviewed  AccountClosureRequest[]  @relation("AccountClosureReviewer")
+  closureDecisionsReviewed AccountClosureDecision[] @relation("AccountClosureDecisionReviewer")
+  otpCodes                 PhoneOtpCode[]
+  createdAt                DateTime                 @default(now()) @db.Timestamptz(6)
+  updatedAt                DateTime                 @updatedAt @db.Timestamptz(6)
 
   @@index([role, status])
   @@index([countryId])
   @@map("users")
+}
+
+model AccountClosureRequest {
+  id           String                   @id @default(cuid())
+  userId       String                   @unique
+  user         User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  reason       String?
+  status       AccountClosureStatus     @default(PENDING)
+  requestedAt  DateTime                 @default(now()) @db.Timestamptz(6)
+  reviewedAt   DateTime?                @db.Timestamptz(6)
+  reviewedById String?
+  reviewedBy   User?                    @relation("AccountClosureReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewReason String?
+  decisions    AccountClosureDecision[]
+  createdAt    DateTime                 @default(now()) @db.Timestamptz(6)
+  updatedAt    DateTime                 @updatedAt @db.Timestamptz(6)
+
+  @@index([status, requestedAt])
+  @@map("account_closure_requests")
+}
+
+model AccountClosureDecision {
+  id           String                      @id @default(cuid())
+  requestId    String
+  request      AccountClosureRequest       @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  decision     AccountClosureDecisionValue
+  reason       String
+  reviewedById String?
+  reviewedBy   User?                       @relation("AccountClosureDecisionReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  createdAt    DateTime                    @default(now()) @db.Timestamptz(6)
+
+  @@index([requestId, createdAt])
+  @@map("account_closure_decisions")
 }
 
 /// One-time passcodes for phone login/registration and order confirmation.

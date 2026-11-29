@@ -18,19 +18,17 @@ import { KycDecisionForm } from '@/components/admin/kyc-decision';
 /**
  * `GET /admin/queues`
  *
- * The four piles a marketplace has to work through before lunch: a listing nobody has looked at,
- * a stall that cannot open until a person says yes, the ID documents behind that yes, and reviews
- * somebody reported. Tabs are links rather than client state so a queue can be sent around the
- * team as a URL and so the page works on a connection that never finishes hydrating.
+ * The five piles a marketplace team works through before lunch: listings, stalls, ID documents,
+ * reported reviews, and account-closure requests that need a human decision.
  */
 export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = { title: 'Moderation queues', robots: { index: false } };
 
-const TABS = ['listings', 'shops', 'kyc', 'reviews'] as const;
+const TABS = ['listings', 'shops', 'kyc', 'reviews', 'closures'] as const;
 type Tab = (typeof TABS)[number];
 
-const TAB_LABEL: Record<Tab, string> = { listings: 'Listings', shops: 'Stalls', kyc: 'ID documents', reviews: 'Reviews' };
+const TAB_LABEL: Record<Tab, string> = { listings: 'Listings', shops: 'Stalls', kyc: 'ID documents', reviews: 'Reviews', closures: 'Closures' };
 
 const REVIEW_STATUSES = ['PENDING', 'PUBLISHED', 'REMOVED'] as const;
 
@@ -60,7 +58,7 @@ function TabChip({ href, active, label, count }: { href: string; active: boolean
 }
 
 export default async function AdminQueuesPage({ searchParams }: { searchParams: Record<string, string | string[] | undefined> }) {
-  await adminPage('/admin/queues');
+  const admin = await adminPage('/admin/queues');
 
   const requestedTab = TABS.includes(searchParams.tab as Tab) ? (searchParams.tab as Tab) : 'listings';
   const reviewParams = parseParams(reviewQueueQuerySchema, searchParams);
@@ -90,6 +88,7 @@ export default async function AdminQueuesPage({ searchParams }: { searchParams: 
     shops: queues.shops.length,
     kyc: kycByShop.size,
     reviews: queues.pendingReviewCount,
+    closures: queues.closureRequests.length,
   };
 
   const tabHref = (tab: Tab) => hrefWith('/admin/queues', { tab }, { tab });
@@ -99,9 +98,8 @@ export default async function AdminQueuesPage({ searchParams }: { searchParams: 
       <section className="card p-5">
         <h1 className="text-xl font-semibold text-ink-900">Queues</h1>
         <p className="mt-1 max-w-prose text-sm text-ink-600">
-          Each decision here is filed with your name and a reason, and the person affected is told. A listing that is refused stays
-          editable, an account that is banned keeps its orders, and a review that is hidden keeps its text — nothing on these four tabs is
-          ever deleted.
+          Each decision here is filed with your name and a reason, and the person affected is told. An account
+          closure only takes effect after approval; retained order, payment, and audit records are never deleted.
         </p>
         <div className="mt-4 flex flex-wrap gap-2" role="group" aria-label="Queue">
           {TABS.map((tab) => (
@@ -356,6 +354,93 @@ export default async function AdminQueuesPage({ searchParams }: { searchParams: 
             }
             className="border-t border-ink-100"
           />
+        </section>
+      )}
+      {requestedTab === 'closures' && (
+        <section className="card overflow-hidden">
+          <div className="border-b border-ink-100 px-5 py-3">
+            <h2 className="text-sm font-semibold uppercase tracking-wide text-ink-500">Account closure requests</h2>
+            <p className="mt-1 text-xs text-ink-600">
+              Approval permanently closes the account, scrubs its profile details, revokes access, and emails the user a confirmation.
+            </p>
+          </div>
+          {queues.closureRequests.length === 0 ? (
+            <EmptyState title="No closure requests" description="No account is waiting for a closure decision." />
+          ) : (
+            <ul className="divide-y divide-ink-100">
+              {queues.closureRequests.map((request) => (
+                <li key={request.id} className="grid gap-4 px-5 py-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Link href={`/admin/users/${request.userId}`} className="text-sm font-semibold text-ink-900 hover:text-bemz-700">
+                        {request.user.name ?? 'Unnamed account'}
+                      </Link>
+                      <Badge tone="neutral">{humanise(request.user.role)}</Badge>
+                      <Badge tone={request.user.status === 'ACTIVE' ? 'success' : 'warning'}>{humanise(request.user.status)}</Badge>
+                    </div>
+                    <p className="text-xs text-ink-500">
+                      {request.user.email ?? 'No email'} · <span className="tabular">{request.user.phone ?? 'No phone'}</span>
+                      {' · '}requested {formatRelative(request.requestedAt)}
+                    </p>
+                    <div className="rounded-card bg-ink-50 p-3 text-sm text-ink-700">
+                      <p className="text-xs font-medium uppercase tracking-wide text-ink-500">User&rsquo;s reason</p>
+                      <p className="mt-1 whitespace-pre-wrap">{request.reason ?? 'No reason supplied.'}</p>
+                    </div>
+                  </div>
+                  <div className="space-y-3">
+                    <p className="text-xs text-ink-500">
+                      Open orders, unresolved shops, and in-flight payouts block approval. Clear those first, then decide again.
+                    </p>
+                    {request.userId === admin.id ? (
+                      <div className="space-y-3">
+                        <p className="rounded-card bg-amber-50 p-3 text-xs text-amber-900">
+                          This is your own request. Another admin must approve it; you may reject it here.
+                        </p>
+                        <AdminDecisionForm
+                          endpoint={`/api/admin/closures/${request.id}`}
+                          method="PATCH"
+                          field="decision"
+                          subject="your account closure request"
+                          choices={[
+                            {
+                              value: 'REJECT',
+                              label: 'Reject request',
+                              needsReason: true,
+                              variant: 'secondary',
+                              hint: 'Leaves the account active and emails you your reason.',
+                            },
+                          ]}
+                        />
+                      </div>
+                    ) : (
+                      <AdminDecisionForm
+                        endpoint={`/api/admin/closures/${request.id}`}
+                        method="PATCH"
+                        field="decision"
+                        subject={request.user.name ?? 'the account'}
+                        choices={[
+                          {
+                            value: 'APPROVE',
+                            label: 'Approve closure',
+                            needsReason: true,
+                            variant: 'danger',
+                            hint: 'Closes and scrubs the account, then emails the user that the request was accepted.',
+                          },
+                          {
+                            value: 'REJECT',
+                            label: 'Reject request',
+                            needsReason: true,
+                            variant: 'secondary',
+                            hint: 'Leaves the account active and emails the user your reason.',
+                          },
+                        ]}
+                      />
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       )}
     </div>

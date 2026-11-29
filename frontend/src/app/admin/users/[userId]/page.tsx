@@ -177,6 +177,37 @@ export default async function AdminUserCasePage({
         )}
       </section>
 
+      {account.closureRequest && (
+        <section className="card p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold uppercase tracking-wide text-ink-500">Account closure history</h2>
+            <Badge tone={account.closureRequest.status === 'PENDING' ? 'warning' : 'neutral'}>
+              {humanise(account.closureRequest.status)}
+            </Badge>
+          </div>
+          <p className="mt-2 text-sm text-ink-700">
+            Requested {formatDateTime(account.closureRequest.requestedAt)}
+            {account.closureRequest.reason ? `: ${account.closureRequest.reason}` : ' without a reason.'}
+          </p>
+          {account.closureRequest.decisions.length === 0 ? (
+            <p className="mt-2 text-xs text-ink-500">No admin has decided this request yet.</p>
+          ) : (
+            <ul className="mt-3 divide-y divide-ink-100">
+              {account.closureRequest.decisions.map((decision) => (
+                <li key={decision.id} className="py-3 first:pt-0 last:pb-0">
+                  <p className="text-sm font-medium text-ink-900">
+                    {decision.decision === 'APPROVE' ? 'Approved' : 'Rejected'} by{' '}
+                    {decision.reviewedBy?.name ?? decision.reviewedBy?.email ?? 'a deleted admin account'} ·{' '}
+                    <span className="font-normal text-ink-500">{formatDateTime(decision.createdAt)}</span>
+                  </p>
+                  <p className="mt-1 whitespace-pre-wrap text-sm text-ink-700">{decision.reason}</p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
       <section className="card overflow-hidden">
         <div className="border-b border-ink-100 px-5 py-3">
           <h2 className="text-sm font-semibold uppercase tracking-wide text-ink-500">Stalls they own</h2>

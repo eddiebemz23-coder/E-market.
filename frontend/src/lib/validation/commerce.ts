@@ -132,6 +132,11 @@ export const adminUserStatusSchema = z.object({
   reason: optionalText(400),
 });
 
+export const adminAccountClosureDecisionSchema = z.object({
+  decision: z.enum(['APPROVE', 'REJECT']),
+  reason: z.string().trim().min(5, 'Give a reason of at least 5 characters').max(400),
+});
+
 export const adminUsersQuerySchema = pagination.extend({
   q: optionalText(120),
   status: z.enum(['ACTIVE', 'PENDING_VERIFICATION', 'SUSPENDED', 'BANNED']).optional(),

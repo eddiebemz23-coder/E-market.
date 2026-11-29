@@ -558,6 +558,25 @@ export async function adminUserCase(userId: string) {
       preferredCurrency: true,
       createdAt: true,
       lastLoginAt: true,
+      closureRequest: {
+        select: {
+          status: true,
+          reason: true,
+          requestedAt: true,
+          reviewedAt: true,
+          reviewReason: true,
+          decisions: {
+            select: {
+              id: true,
+              decision: true,
+              reason: true,
+              createdAt: true,
+              reviewedBy: { select: { id: true, name: true, email: true } },
+            },
+            orderBy: { createdAt: 'desc' },
+          },
+        },
+      },
       shopsOwned: {
         select: { id: true, name: true, slug: true, status: true, kycStatus: true, ratingAvg: true, ratingCount: true, negativeReviewCount: true, bannedAt: true, banReason: true, totalSalesCount: true },
       },
@@ -589,9 +608,9 @@ export async function adminUserCase(userId: string) {
   };
 }
 
-/** The three queues the platform team works through in the morning. */
+/** The five queues the platform team works through in the morning. */
 export async function moderationQueues() {
-  const [products, shops, kyc, reviews] = await Promise.all([
+  const [products, shops, kyc, reviews, closureRequests] = await Promise.all([
     prisma.product.findMany({
       where: { status: 'PENDING_REVIEW', deletedAt: null },
       select: {
@@ -639,6 +658,18 @@ export async function moderationQueues() {
       take: 50,
     }),
     prisma.review.count({ where: { status: 'PENDING' } }),
+    prisma.accountClosureRequest.findMany({
+      where: { status: 'PENDING' },
+      select: {
+        id: true,
+        userId: true,
+        reason: true,
+        requestedAt: true,
+        user: { select: { id: true, name: true, email: true, phone: true, role: true, status: true } },
+      },
+      orderBy: { requestedAt: 'asc' },
+      take: 50,
+    }),
   ]);
 
   return {
@@ -650,6 +681,7 @@ export async function moderationQueues() {
     shops,
     kycDocuments: kyc,
     pendingReviewCount: reviews,
+    closureRequests,
   };
 }
 

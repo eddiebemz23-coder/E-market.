@@ -102,6 +102,10 @@ export const updateProfileSchema = z.object({
   currentPassword: z.string().min(1).max(200).optional(),
 });
 
+export const accountClosureRequestSchema = z.object({
+  reason: optionalText(400),
+});
+
 export const changePasswordSchema = z.object({
   /** Omitted the first time an OTP-only account sets a password. */
   currentPassword: z.string().min(1).max(200).optional(),

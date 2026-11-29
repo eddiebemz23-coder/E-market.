@@ -18,6 +18,7 @@ const SOURCE_FILES = new Set([
   'src/lib/services/two-factor.ts',
   'src/lib/services/reviews.ts',
   'src/lib/services/accounts.ts',
+  'src/lib/services/account-closure.ts',
   'src/lib/services/moderation.ts',
   'src/lib/services/shops.ts',
   'src/lib/services/orders.ts',
@@ -30,6 +31,8 @@ const SOURCE_FILES = new Set([
   'src/lib/validation/enums.ts',
   'src/lib/geo-africa.ts',
   'src/app/api/me/route.ts',
+  'src/app/api/me/closure/route.ts',
+  'src/app/api/admin/closures/[requestId]/route.ts',
   'prisma/seed-testing-goods.ts',
 ]);
 const compiled = new Map();
@@ -275,6 +278,7 @@ function serviceFixture(t, database, options = {}) {
   };
   return {
     api: loadTs('src/lib/services/accounts.ts', deps), email, notices, events, credentialCalls,
+    loadClosure: () => loadTs('src/lib/services/account-closure.ts', deps),
     loadModeration: () => loadTs('src/lib/services/moderation.ts', { ...deps, '../env': {} }),
     loadShops: () => loadTs('src/lib/services/shops.ts', {
       ...deps,
@@ -1400,6 +1404,7 @@ check('password primary credential never creates a NextAuth session without seco
   const { authOptions } = loadTs('src/lib/auth/options.ts', {
     'server-only': {}, 'next-auth/providers/credentials': (config) => config,
     '../env': { env: () => ({ NEXTAUTH_SECRET: 'fixture' }) },
+    '../prisma': { prisma: {} },
     './device-identity': { isBannedHash: async () => false },
     '../services/two-factor': { consumeTwoFactorChallenge: async (input) => {
       consumeCalls.push(copy(input));
@@ -1417,16 +1422,34 @@ check('password primary credential never creates a NextAuth session without seco
   assert.deepEqual(consumeCalls.map((call) => call.provider), ['phone-otp', 'password']);
 });
 
-check('a banned device session is expired and guarded session resolution rejects it', async () => {
+check('a banned device session is expired and guarded session resolution rejects it', async (t) => {
   const { authOptions } = loadTs('src/lib/auth/options.ts', {
     'server-only': {}, 'next-auth/providers/credentials': (config) => config,
     '../env': { env: () => ({ NEXTAUTH_SECRET: 'fixture' }) },
+    '../prisma': { prisma: strictMocks(t, {}, 'auth-options.prisma') },
     './device-identity': { isBannedHash: async () => true },
     '../services/two-factor': { consumeTwoFactorChallenge: async () => null },
   });
   const session = await authOptions.callbacks.session({
     session: { user: { id: USER_ID }, expires: '2099-01-01T00:00:00.000Z' },
     token: { uid: USER_ID, deviceHash: 'banned-device', role: 'BUYER' },
+  });
+  assert.equal(session.expires, new Date(0).toISOString());
+});
+
+check('an approved account closure expires the existing JWT session on its next read', async (t) => {
+  const { authOptions } = loadTs('src/lib/auth/options.ts', {
+    'server-only': {}, 'next-auth/providers/credentials': (config) => config,
+    '../env': { env: () => ({ NEXTAUTH_SECRET: 'fixture' }) },
+    '../prisma': { prisma: strictMocks(t, {
+      user: { async findUnique({ where }) { assert.equal(where.id, USER_ID); return { status: 'DELETED' }; } },
+    }, 'closed-session.prisma') },
+    './device-identity': { isBannedHash: async () => false },
+    '../services/two-factor': { consumeTwoFactorChallenge: async () => null },
+  });
+  const session = await authOptions.callbacks.session({
+    session: { user: { id: USER_ID }, expires: '2099-01-01T00:00:00.000Z' },
+    token: { uid: USER_ID, role: 'BUYER' },
   });
   assert.equal(session.expires, new Date(0).toISOString());
 });
@@ -2211,56 +2234,238 @@ check('KYC approval cannot reactivate a concurrently banned shop', async (t) => 
   assert.equal(f.email.mails.length, 0);
 });
 
-function meRouteFixture(t, options = {}) {
-  let user = userRow({ status: 'ACTIVE' });
-  const notices = [];
-  const prisma = strictMocks(t, {
-    order: { async count() { return 0; } },
-    shop: { async findFirst() { return null; } },
+function closureRequestRow(overrides = {}) {
+  return {
+    id: 'closure-request-1',
+    userId: USER_ID,
+    reason: 'I no longer need the account.',
+    status: 'PENDING',
+    requestedAt: new Date('2026-11-29T09:00:00Z'),
+    reviewedAt: null,
+    reviewedById: null,
+    reviewReason: null,
+    ...overrides,
+  };
+}
+
+function closureServiceFixture(t, options = {}) {
+  let user = userRow({ status: options.userStatus ?? 'ACTIVE' });
+  let request = options.request === null ? null : closureRequestRow(options.request);
+  const events = options.events ?? [];
+  const userWrites = [];
+  const requestWrites = [];
+  const revokedChallenges = [];
+  const audits = [];
+  const notifications = [];
+  const database = {
     user: {
+      async findUnique(query) { return project(user, query.select); },
       async update({ where, data, select }) {
-        if (options.concurrentBanned) {
-          assert.equal(where.status.not, 'BANNED');
-          throw new FixturePrismaError('P2025');
-        }
+        userWrites.push(plain({ where, data }));
+        if (options.concurrentBanned || where.status?.notIn?.includes(user.status)) throw new FixturePrismaError('P2025');
         assignDefined(user, data);
         return project(user, select);
       },
     },
-  }, 'me-route.prisma');
-  const http = {
-    withRoute: (handler) => handler,
-    jsonBody: (body, status = 200) => ({ body, status }),
-    readJson: async () => ({}),
-    privateCache: () => ({}),
-    conflict: (message) => Object.assign(new Error(message), { status: 409 }),
-    unprocessable: (message) => Object.assign(new Error(message), { status: 422 }),
+    accountClosureRequest: {
+      async findUnique(query) {
+        if (!request || (query.where.userId && query.where.userId !== request.userId)) return null;
+        if (query.include?.user) return { ...copy(request), user: project(user, query.include.user.select) };
+        return project(request, query.select);
+      },
+      async upsert({ where, create, update, select }) {
+        assert.equal(where.userId, USER_ID);
+        requestWrites.push(plain(update));
+        request = request ? assignDefined(request, update) : { id: 'closure-request-1', ...copy(create) };
+        return project(request, select);
+      },
+      async update({ where, data, select }) {
+        requestWrites.push(plain({ where, data }));
+        if (where.status === 'PENDING' && request.status !== 'PENDING') throw new FixturePrismaError('P2025');
+        assignDefined(request, data);
+        return project(request, select);
+      },
+    },
+    order: { async count() { return options.openOrders ?? 0; } },
+    shop: { async findFirst() { return options.shop ?? null; } },
+    payout: { async count() { return options.payouts ?? 0; } },
+    twoFactorChallenge: {
+      async updateMany(query) { revokedChallenges.push(plain(query)); return { count: 1 }; },
+    },
+    notification: {
+      async create({ data }) { notifications.push(plain(data)); return copy(data); },
+    },
+    accountClosureDecision: {
+      async create({ data }) { audits.push(plain(data)); return copy(data); },
+    },
+    async $transaction(callback) {
+      const beforeUser = copy(user);
+      const beforeRequest = copy(request);
+      try {
+        const result = await callback(strictMocks(t, database, 'closure.transaction'));
+        events.push('transaction.committed');
+        return result;
+      } catch (error) {
+        user = beforeUser;
+        request = beforeRequest;
+        throw error;
+      }
+    },
   };
-  const route = loadTs('src/app/api/me/route.ts', {
-    '@/lib/http': http,
-    '@/lib/auth/guards': { requireUser: async () => copy(user) },
-    '@/lib/services/accounts': { loadMe: async () => ({}), updateProfile: async () => ({}) },
-    '@/lib/validation/auth': { updateProfileSchema: {} },
-    '@/lib/prisma': { prisma, Prisma: prismaTypes },
-    '@/lib/email': { notifyAccountChange: async (input) => { notices.push(copy(input)); } },
-  });
-  return { route, notices, get user() { return copy(user); } };
+  const harness = serviceFixture(t, database, { events });
+  return {
+    ...harness,
+    userWrites,
+    requestWrites,
+    revokedChallenges,
+    audits,
+    notifications,
+    get user() { return copy(user); },
+    get request() { return copy(request); },
+  };
 }
 
-check('account deletion cannot overwrite a concurrent permanent account ban', async (t) => {
-  const f = meRouteFixture(t, { concurrentBanned: true });
-  await assert.rejects(f.route.DELETE(new Request('http://fixture.test/api/me', { method: 'DELETE' })), { status: 409 });
-  assert.equal(f.user.status, 'ACTIVE');
-  assert.equal(f.notices.length, 0);
+check('account route no longer exposes immediate deletion', (t) => {
+  const route = loadTs('src/app/api/me/route.ts', {
+    '@/lib/http': { withRoute: (handler) => handler, jsonBody: (body) => ({ body }), readJson: async () => ({}), privateCache: () => ({}) },
+    '@/lib/auth/guards': { requireUser: async () => userRow() },
+    '@/lib/services/accounts': { loadMe: async () => ({}), updateProfile: async () => ({}) },
+    '@/lib/validation/auth': { updateProfileSchema: {} },
+  });
+  assert.equal(route.DELETE, undefined);
 });
 
-check('ordinary account deletion still scrubs identifiers and sends one closure notice', async (t) => {
-  const f = meRouteFixture(t);
-  const result = await f.route.DELETE(new Request('http://fixture.test/api/me', { method: 'DELETE' }));
-  assert.deepEqual(plain(result), { body: { closed: true }, status: 200 });
+check('closure request endpoint creates a pending request instead of closing the account', async (t) => {
+  const calls = [];
+  const pending = closureRequestRow({ reason: 'Please close my account.' });
+  const route = loadTs('src/app/api/me/closure/route.ts', {
+    '@/lib/http': {
+      withRoute: (handler) => handler,
+      created: (body) => ({ body, status: 201 }),
+      readJson: async () => ({ reason: 'Please close my account.' }),
+      privateCache: () => ({}),
+    },
+    '@/lib/auth/guards': { requireUser: async () => ({ id: USER_ID }) },
+    '@/lib/services/account-closure': {
+      async requestAccountClosure(...args) { calls.push(copy(args)); return pending; },
+    },
+    '@/lib/validation/auth': { accountClosureRequestSchema: {} },
+  });
+  const result = await route.POST(new Request('http://fixture.test/api/me/closure', { method: 'POST' }));
+  assert.deepEqual(calls, [[USER_ID, 'Please close my account.']]);
+  assert.deepEqual(plain(result), { body: plain(pending), status: 201 });
+});
+
+check('admin closure endpoint requires an admin and records the deciding admin id', async (t) => {
+  const calls = [];
+  const route = loadTs('src/app/api/admin/closures/[requestId]/route.ts', {
+    zod,
+    '@/lib/http': {
+      withRoute: (handler) => handler,
+      readJson: async () => ({ decision: 'APPROVE', reason: 'Request verified with the account owner.' }),
+      jsonBody: (body) => ({ body }),
+      privateCache: () => ({}),
+    },
+    '@/lib/auth/guards': { requireAdmin: async () => ({ id: 'admin-fixture' }) },
+    '@/lib/services/account-closure': {
+      async reviewAccountClosure(...args) { calls.push(copy(args)); return { status: 'APPROVED' }; },
+    },
+    '@/lib/validation/commerce': { adminAccountClosureDecisionSchema: {} },
+  });
+  const result = await route.PATCH(new Request('http://fixture.test/api/admin/closures/closure-1', { method: 'PATCH' }), {
+    params: { requestId: 'closure-request-1' },
+  });
+  assert.deepEqual(calls, [['closure-request-1', { decision: 'APPROVE', reason: 'Request verified with the account owner.', actorId: 'admin-fixture' }]]);
+  assert.deepEqual(plain(result), { body: { status: 'APPROVED' } });
+});
+
+check('account closure request stays pending and does not sign the user out or send a closure email', async (t) => {
+  const f = closureServiceFixture(t, { request: null });
+  const result = await f.loadClosure().requestAccountClosure(USER_ID, 'Ready to leave.');
+  assert.equal(result.status, 'PENDING');
+  assert.equal(f.user.status, 'ACTIVE');
+  assert.equal(f.user.email, OLD_EMAIL);
+  assert.equal(f.userWrites.length, 0);
+  assert.equal(f.email.mails.length, 0);
+});
+
+check('a second pending closure request is refused without creating another request', async (t) => {
+  const f = closureServiceFixture(t);
+  await assert.rejects(f.loadClosure().requestAccountClosure(USER_ID), { status: 409 });
+  assert.equal(f.requestWrites.length, 0);
+});
+
+check('open orders block a closure request before it reaches an admin', async (t) => {
+  const f = closureServiceFixture(t, { request: null, openOrders: 1 });
+  await assert.rejects(f.loadClosure().requestAccountClosure(USER_ID), { status: 422 });
+  assert.equal(f.requestWrites.length, 0);
+});
+
+check('closure approval scrubs the account, revokes challenges, audits the decision, and emails the captured address', async (t) => {
+  const f = closureServiceFixture(t);
+  const result = await f.loadClosure().reviewAccountClosure('closure-request-1', {
+    decision: 'APPROVE',
+    reason: 'Identity and closure request verified.',
+    actorId: 'admin-fixture',
+  });
+  assert.deepEqual(plain(result), { status: 'APPROVED' });
   assert.equal(f.user.status, 'DELETED');
   assert.equal(f.user.email, null);
-  assert.equal(f.notices.length, 1);
+  assert.equal(f.user.name, null);
+  assert.equal(f.user.phone, `deleted:${USER_ID}`);
+  assert.equal(f.user.passwordHash, null);
+  assert.equal(f.request.status, 'APPROVED');
+  assert.equal(f.revokedChallenges.length, 1);
+  assert.equal(f.audits.length, 1);
+  assert.equal(f.audits[0].decision, 'APPROVE');
+  assert.equal(f.audits[0].reviewedById, 'admin-fixture');
+  assert.equal(f.email.mails.length, 1);
+  assert.equal(f.email.mails[0].to, OLD_EMAIL);
+  assert.match(f.email.mails[0].subject, /closure request was approved/);
+  assert.match(f.email.mails[0].text, /request to close/);
+  ordered(f.events, 'transaction.committed', 'notify.start', 'notify.finish');
+});
+
+check('closure approval cannot overwrite a concurrent permanent ban or send a confirmation', async (t) => {
+  const f = closureServiceFixture(t, { concurrentBanned: true });
+  await assert.rejects(f.loadClosure().reviewAccountClosure('closure-request-1', {
+    decision: 'APPROVE',
+    reason: 'Request verified with the account owner.',
+    actorId: 'admin-fixture',
+  }), { status: 409 });
+  assert.equal(f.user.status, 'ACTIVE');
+  assert.equal(f.request.status, 'PENDING');
+  assert.equal(f.email.mails.length, 0);
+});
+
+check('closure rejection leaves the account active and emails the admin reason', async (t) => {
+  const f = closureServiceFixture(t);
+  const result = await f.loadClosure().reviewAccountClosure('closure-request-1', {
+    decision: 'REJECT',
+    reason: 'Please settle the open order first.',
+    actorId: 'admin-fixture',
+  });
+  assert.deepEqual(plain(result), { status: 'REJECTED' });
+  assert.equal(f.user.status, 'ACTIVE');
+  assert.equal(f.user.email, OLD_EMAIL);
+  assert.equal(f.request.status, 'REJECTED');
+  assert.equal(f.notifications.length, 1);
+  assert.equal(f.audits[0].decision, 'REJECT');
+  assert.equal(f.email.mails.length, 1);
+  assert.match(f.email.mails[0].subject, /not approved/);
+  assert.match(f.email.mails[0].text, /settle the open order/);
+});
+
+check('an admin cannot approve their own closure request', async (t) => {
+  const f = closureServiceFixture(t);
+  await assert.rejects(f.loadClosure().reviewAccountClosure('closure-request-1', {
+    decision: 'APPROVE',
+    reason: 'I am leaving the platform.',
+    actorId: USER_ID,
+  }), { status: 403 });
+  assert.equal(f.user.status, 'ACTIVE');
+  assert.equal(f.request.status, 'PENDING');
+  assert.equal(f.email.mails.length, 0);
 });
 
 function testingGoodsSelection() {
@@ -2298,6 +2503,16 @@ check('the migration adds active-review uniqueness and blocks mandatory 2FA with
   assert.match(sql, /CREATE UNIQUE INDEX "reviews_active_shop_per_user_idx"/);
   assert.match(sql, /Mandatory email 2FA requires an email address/);
   assert.match(sql, /"provider" TEXT NOT NULL DEFAULT 'password'/);
+});
+
+check('the closure migration creates one reviewable request per account and durable decisions', () => {
+  const sql = readFileSync(path.resolve(__dirname, 'prisma/migrations/20261129000000_admin_approved_account_closure/migration.sql'), 'utf8');
+  assert.match(sql, /CREATE TYPE "AccountClosureStatus" AS ENUM \('PENDING', 'APPROVED', 'REJECTED'\)/);
+  assert.match(sql, /CREATE TABLE "account_closure_requests"/);
+  assert.match(sql, /CREATE UNIQUE INDEX "account_closure_requests_userId_key"/);
+  assert.match(sql, /CREATE TYPE "AccountClosureDecisionValue" AS ENUM \('APPROVE', 'REJECT'\)/);
+  assert.match(sql, /CREATE TABLE "account_closure_decisions"/);
+  assert.match(sql, /"reason" TEXT NOT NULL/);
 });
 
 const commerceHttp = Object.fromEntries([

@@ -11,6 +11,8 @@ import { Badge } from '@/components/ui/badge';
 import { LinkButton } from '@/components/ui/link-button';
 import { ProfileForm } from '@/components/account/profile-form';
 import { PasswordForm } from '@/components/account/password-form';
+import { SignOutButton } from '@/components/account/sign-out-button';
+import { AccountClosureForm } from '@/components/account/account-closure-form';
 
 /**
  * `GET /account`
@@ -189,8 +191,26 @@ export default async function AccountPage() {
           <div className="border-t border-ink-200 pt-4">
             <PasswordForm hasPassword={me.hasPassword} />
           </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-ink-200 pt-4">
+            <div>
+              <h3 className="text-sm font-medium text-ink-900">End this session</h3>
+              <p className="mt-0.5 text-xs text-ink-500">Sign out now without closing your account.</p>
+            </div>
+            <SignOutButton />
+          </div>
         </section>
       </div>
+
+      <section className="card space-y-3 p-5">
+        <div>
+          <h2 className="text-sm font-semibold text-ink-900">Close your account</h2>
+          <p className="mt-1 max-w-prose text-sm text-ink-600">
+            Request permanent account closure. An app admin must approve it first, and approval is confirmed by email.
+            Open orders, unresolved shops, and in-flight payouts must be settled before closure.
+          </p>
+        </div>
+        <AccountClosureForm request={me.closureRequest} />
+      </section>
 
       <section className="card space-y-3 p-5">
         <h2 className="text-sm font-semibold text-ink-900">Default delivery stop</h2>

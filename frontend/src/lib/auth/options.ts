@@ -2,6 +2,7 @@ import 'server-only';
 import type { NextAuthOptions, User as NextAuthUser } from 'next-auth';
 import CredentialsProvider from 'next-auth/providers/credentials';
 import type { UserRole } from '../prisma';
+import { prisma } from '../prisma';
 import { env } from '../env';
 import { isBannedHash } from './device-identity';
 import { consumeTwoFactorChallenge } from '../services/two-factor';
@@ -104,6 +105,13 @@ export const authOptions: NextAuthOptions = {
         return { ...session, expires: new Date(0).toISOString() };
       }
       if (token.uid) {
+        const account = await prisma.user.findUnique({
+          where: { id: String(token.uid) },
+          select: { status: true },
+        });
+        if (!account || isAccessRevoked(account.status)) {
+          return { ...session, expires: new Date(0).toISOString() };
+        }
         session.user.id = String(token.uid);
         (session.user as BemzSessionUser).role = token.role as UserRole;
         (session.user as BemzSessionUser).deviceHash = deviceHash ?? undefined;

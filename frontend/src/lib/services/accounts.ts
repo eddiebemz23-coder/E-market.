@@ -173,6 +173,9 @@ export async function loadMe(userId: string) {
         select: { id: true, label: true, nearestLandmark: true, district: { select: { name: true } } },
       },
       _count: { select: { orders: true, reviews: true, wishlistEntries: true } },
+      closureRequest: {
+        select: { id: true, status: true, reason: true, requestedAt: true, reviewedAt: true, reviewReason: true },
+      },
     },
   });
 
